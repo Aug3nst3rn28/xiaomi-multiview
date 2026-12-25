@@ -1,0 +1,314 @@
+From 562ca364aa3d7e3bea4912f2450e6d4270482564 Mon Sep 17 00:00:00 2001
+From: multiview <multiview@localhost>
+Date: Fri, 25 Dec 2026 16:14:41 +0800
+Subject: [PATCH 6/6] xiaomi: stay signed in
+
+Save a renewed token, start a new session when the old one has expired, and
+answer 401 only if Xiaomi refuses the saved token.
+---
+ internal/xiaomi/cameras.go    |  10 ++--
+ internal/xiaomi/login_test.go | 100 ++++++++++++++++++++++++++++++++++
+ internal/xiaomi/xiaomi.go     |  34 ++++++++++++
+ pkg/xiaomi/cloud.go           |  35 ++++++++++--
+ 4 files changed, 169 insertions(+), 10 deletions(-)
+ create mode 100644 internal/xiaomi/login_test.go
+
+diff --git a/internal/xiaomi/cameras.go b/internal/xiaomi/cameras.go
+index 1754d10..0aa3db0 100644
+--- a/internal/xiaomi/cameras.go
++++ b/internal/xiaomi/cameras.go
+@@ -243,7 +243,7 @@ func apiCameras(w http.ResponseWriter, r *http.Request) {
+ 	query := r.URL.Query()
+ 	list, err := listCameras(userRequest(query))
+ 	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
++		httpError(w, err)
+ 		return
+ 	}
+ 	addrs, _ := net.InterfaceAddrs()
+@@ -291,7 +291,7 @@ func apiLogout(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := app.PatchConfig([]string{"xiaomi", user}, nil); err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
++		httpError(w, err)
+ 	}
+ }
+ 
+@@ -341,7 +341,7 @@ func apiProp(w http.ResponseWriter, r *http.Request) {
+ 	case errors.As(err, &bad):
+ 		http.Error(w, err.Error(), http.StatusBadRequest)
+ 	case err != nil:
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
++		httpError(w, err)
+ 	default:
+ 		api.ResponseJSON(w, res)
+ 	}
+@@ -468,13 +468,13 @@ func apiLenses(w http.ResponseWriter, r *http.Request) {
+ 		}.Encode(),
+ 	})
+ 	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
++		httpError(w, err)
+ 		return
+ 	}
+ 
+ 	res, err := miss.ProbeLenses(rawURL, time.Duration(seconds)*time.Second)
+ 	if err != nil {
+-		http.Error(w, err.Error(), http.StatusInternalServerError)
++		httpError(w, err)
+ 		return
+ 	}
+ 	api.ResponseJSON(w, res)
+diff --git a/internal/xiaomi/login_test.go b/internal/xiaomi/login_test.go
+new file mode 100644
+index 0000000..8ef3031
+--- /dev/null
++++ b/internal/xiaomi/login_test.go
+@@ -0,0 +1,100 @@
++package xiaomi
++
++import (
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/internal/app"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi"
++)
++
++type fakeXiaomi func(w http.ResponseWriter, r *http.Request)
++
++func (f fakeXiaomi) RoundTrip(r *http.Request) (*http.Response, error) {
++	w := httptest.NewRecorder()
++	f(w, r)
++	res := w.Result()
++	res.Request = r
++	return res, nil
++}
++
++func useAccount(t *testing.T, token string, server fakeXiaomi) (config func() string) {
++	path := filepath.Join(t.TempDir(), "config.yaml")
++	if err := os.WriteFile(path, []byte("xiaomi:\n  \"42\": "+token+"\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	old := http.DefaultTransport
++	http.DefaultTransport = server
++	app.ConfigPath, tokens, clouds = path, map[string]string{"42": token}, nil
++	t.Cleanup(func() { http.DefaultTransport, app.ConfigPath, tokens, clouds = old, "", nil, nil })
++	return func() string {
++		b, _ := os.ReadFile(path)
++		return string(b)
++	}
++}
++
++// The person signs in once. After that the engine has to keep the login alive itself:
++// save a renewed token, and start a new session when the old one runs out.
++func TestStaysSignedIn(t *testing.T) {
++	logins, requests := 0, 0
++	config := useAccount(t, "V1:first", func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Host + r.URL.Path {
++		case "account.xiaomi.com/pass/serviceLogin":
++			logins++
++			want := map[int]string{1: "V1:first", 2: "V1:second"}[logins]
++			if c, err := r.Cookie("passToken"); err != nil || c.Value != want {
++				t.Errorf("login %d with %v, want %s", logins, c, want)
++			}
++			_, _ = w.Write([]byte(`&&&START&&&{"code":0,"ssecurity":"c2VjcmV0","passToken":"V1:second","location":"https://sts.api.io.mi.com/sts"}`))
++		case "sts.api.io.mi.com/sts":
++			http.SetCookie(w, &http.Cookie{Name: "serviceToken", Value: "st"})
++		default:
++			if requests++; requests == 1 {
++				w.WriteHeader(http.StatusUnauthorized) // the session is over
++			} else {
++				w.WriteHeader(http.StatusTeapot) // got through with the new one
++			}
++		}
++	})
++
++	_, err := cloudRequest("42", "sg", "/any", "{}")
++	if err == nil || !strings.Contains(err.Error(), "teapot") || logins != 2 || requests != 2 {
++		t.Errorf("%v, %d logins, %d requests", err, logins, requests)
++	}
++	if s := config(); !strings.Contains(s, "V1:second") || strings.Contains(s, "V1:first") {
++		t.Errorf("config: %s", s)
++	}
++}
++
++func TestLoginEnded(t *testing.T) {
++	answers := map[string]struct {
++		body  string
++		ended bool
++	}{
++		"refused":       {`&&&START&&&{"code":70016,"location":"https://account.xiaomi.com/fe/service/login"}`, true},
++		"extra check":   {`&&&START&&&{"code":0,"notificationUrl":"https://account.xiaomi.com/x"}`, true},
++		"server broken": {`<html>502</html>`, false}, // no reason to throw the login away
++	}
++	for name, answer := range answers {
++		config := useAccount(t, "V1:first", func(w http.ResponseWriter, r *http.Request) {
++			_, _ = w.Write([]byte(answer.body))
++		})
++		_, err := cloudRequest("42", "sg", "/any", "{}")
++		if err == nil || errors.Is(err, xiaomi.ErrLoginEnded) != answer.ended {
++			t.Errorf("%s: %v", name, err)
++		}
++		w := httptest.NewRecorder()
++		httpError(w, err)
++		if want := map[bool]int{true: 401, false: 500}[answer.ended]; w.Code != want {
++			t.Errorf("%s: status %d", name, w.Code)
++		}
++		if !strings.Contains(config(), "V1:first") {
++			t.Errorf("%s: the token is gone", name)
++		}
++	}
++}
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index 9b42ddf..91062fa 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -112,6 +112,16 @@ func getCloud(userID string) (*xiaomi.Cloud, error) {
+ 	if err := cloud.LoginWithToken(userID, tokens[userID]); err != nil {
+ 		return nil, err
+ 	}
++
++	// Xiaomi can hand out a new token. Without saving it the next start would use the
++	// old one and could end up at the sign-in page.
++	if _, token := cloud.UserToken(); token != tokens[userID] && strings.HasPrefix(token, "V1:") {
++		tokens[userID] = token
++		if err := app.PatchConfig([]string{"xiaomi", userID}, token); err != nil {
++			log.Warn().Err(err).Msg("[xiaomi] can't save the renewed sign-in")
++		}
++	}
++
+ 	if clouds == nil {
+ 		clouds = map[string]*xiaomi.Cloud{userID: cloud}
+ 	} else {
+@@ -125,9 +135,33 @@ func cloudRequest(userID, region, apiURL, params string) ([]byte, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	res, err := cloud.Request(GetBaseURL(region), apiURL, params, nil)
++	if !errors.Is(err, xiaomi.ErrUnauthorized) {
++		return res, err
++	}
++
++	// A session lasts a limited time. Start a new one with the saved token.
++	cloudsMu.Lock()
++	if clouds[userID] == cloud {
++		delete(clouds, userID)
++	}
++	cloudsMu.Unlock()
++
++	if cloud, err = getCloud(userID); err != nil {
++		return nil, err
++	}
+ 	return cloud.Request(GetBaseURL(region), apiURL, params, nil)
+ }
+ 
++// httpError answers 401 if only a new sign-in can help.
++func httpError(w http.ResponseWriter, err error) {
++	code := http.StatusInternalServerError
++	if errors.Is(err, xiaomi.ErrLoginEnded) {
++		code = http.StatusUnauthorized
++	}
++	http.Error(w, err.Error(), code)
++}
++
+ func cloudUserRequest(user *url.Userinfo, apiURL, params string) ([]byte, error) {
+ 	userID := user.Username()
+ 	region, _ := user.Password()
+diff --git a/pkg/xiaomi/cloud.go b/pkg/xiaomi/cloud.go
+index 8f921bc..6cebf13 100644
+--- a/pkg/xiaomi/cloud.go
++++ b/pkg/xiaomi/cloud.go
+@@ -328,6 +328,18 @@ func (l *LoginError) Error() string {
+ 
+ var errMissingServiceToken = errors.New("xiaomi: missing serviceToken")
+ 
++// ErrLoginEnded means that Xiaomi no longer accepts the saved token. The person has
++// to sign in again. A network problem is never reported this way.
++var ErrLoginEnded = errors.New("xiaomi: sign-in has ended")
++
++// ErrUnauthorized means that the session is over. LoginWithToken starts a new one.
++var ErrUnauthorized = errors.New("xiaomi: session has expired")
++
++func isUnauthorized(message []byte) bool {
++	message = bytes.ToLower(message)
++	return bytes.Contains(message, []byte("auth err")) || bytes.Contains(message, []byte("servicetoken_expired"))
++}
++
+ func (c *Cloud) finishAuth(location string, followSkip bool) error {
+ 	res, err := c.client.Get(location)
+ 	if err != nil {
+@@ -419,17 +431,17 @@ func (c *Cloud) LoginWithToken(userID, passToken string) error {
+ 	}
+ 
+ 	var v1 struct {
++		Code      int    `json:"code"`
+ 		Ssecurity []byte `json:"ssecurity"`
+ 		PassToken string `json:"passToken"`
+ 		Location  string `json:"location"`
+ 	}
+-	body, err := readLoginResponse(res.Body, &v1)
+-	if err != nil {
++	if _, err = readLoginResponse(res.Body, &v1); err != nil {
+ 		return err
+ 	}
+ 
+-	if v1.Location == "" {
+-		return fmt.Errorf("xiaomi: %s", body)
++	if v1.Code != 0 || v1.Location == "" {
++		return fmt.Errorf("%w (code %d)", ErrLoginEnded, v1.Code)
+ 	}
+ 
+ 	c.userID = userID
+@@ -441,7 +453,11 @@ func (c *Cloud) LoginWithToken(userID, passToken string) error {
+ 		c.passToken = v1.PassToken
+ 	}
+ 
+-	return c.finishAuth(v1.Location, true)
++	err = c.finishAuth(v1.Location, true)
++	if errors.Is(err, errMissingServiceToken) {
++		return ErrLoginEnded
++	}
++	return err
+ }
+ 
+ func (c *Cloud) UserToken() (string, string) {
+@@ -490,6 +506,9 @@ func (c *Cloud) Request(baseURL, apiURL, params string, headers map[string]strin
+ 	}
+ 	defer res.Body.Close()
+ 
++	if res.StatusCode == http.StatusUnauthorized {
++		return nil, ErrUnauthorized
++	}
+ 	if res.StatusCode != http.StatusOK {
+ 		return nil, errors.New(res.Status)
+ 	}
+@@ -498,6 +517,9 @@ func (c *Cloud) Request(baseURL, apiURL, params string, headers map[string]strin
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if isUnauthorized(body) { // this answer is not encrypted
++		return nil, ErrUnauthorized
++	}
+ 
+ 	ciphertext, err := base64.StdEncoding.DecodeString(string(body))
+ 	if err != nil {
+@@ -518,6 +540,9 @@ func (c *Cloud) Request(baseURL, apiURL, params string, headers map[string]strin
+ 		return nil, err
+ 	}
+ 
++	if res1.Code != 0 && isUnauthorized([]byte(res1.Message)) {
++		return nil, ErrUnauthorized
++	}
+ 	if res1.Code != 0 {
+ 		return nil, errors.New("xiaomi: " + res1.Message)
+ 	}
+-- 
+2.43.0
+

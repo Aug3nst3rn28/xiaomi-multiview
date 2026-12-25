@@ -1,0 +1,179 @@
+From 2a6cfa9826856de7c97b80c5f50d086bd24a43a6 Mon Sep 17 00:00:00 2001
+From: xcv <dev@local>
+Date: Fri, 25 Dec 2026 12:21:28 +0800
+Subject: [PATCH 3/3] xiaomi: tell which cameras are on this network; sign out
+
+---
+ internal/xiaomi/cameras.go      | 54 +++++++++++++++++++++++++++++++++
+ internal/xiaomi/cameras_test.go | 46 ++++++++++++++++++++++++++++
+ 2 files changed, 100 insertions(+)
+
+diff --git a/internal/xiaomi/cameras.go b/internal/xiaomi/cameras.go
+index 1c9cb29..a1d3e52 100644
+--- a/internal/xiaomi/cameras.go
++++ b/internal/xiaomi/cameras.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"net/http"
+ 	"net/url"
+ 	"strconv"
+@@ -11,6 +12,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
++	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/miss"
+ )
+ 
+@@ -20,10 +22,12 @@ import (
+ //	GET  /api/xiaomi/prop?id=&region=&did=&prop=<siid.piid>[&prop=...]
+ //	POST /api/xiaomi/prop?id=&region=&did=&prop=<siid.piid>&value=<bool|number>
+ //	GET  /api/xiaomi/lenses?id=&region=&did=&model=&ip=[&seconds=6]
++//	POST /api/xiaomi/logout?id=<user>
+ func initCameras() {
+ 	api.HandleFunc("api/xiaomi/cameras", apiCameras)
+ 	api.HandleFunc("api/xiaomi/prop", apiProp)
+ 	api.HandleFunc("api/xiaomi/lenses", apiLenses)
++	api.HandleFunc("api/xiaomi/logout", apiLogout)
+ }
+ 
+ type requestFunc func(apiURL, params string) ([]byte, error)
+@@ -39,6 +43,10 @@ type Camera struct {
+ 	Shared bool   `json:"shared"`
+ 	Home   string `json:"home,omitempty"`
+ 	Room   string `json:"room,omitempty"`
++
++	// Local tells if the camera's address is in a network of this computer.
++	// Cameras answer only on their own network. Missing if there is no address.
++	Local *bool `json:"local,omitempty"`
+ }
+ 
+ type cameraList struct {
+@@ -238,9 +246,55 @@ func apiCameras(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+ 	}
++	addrs, _ := net.InterfaceAddrs()
++	for _, cam := range list.Cameras {
++		cam.Local = isLocal(cam.IP, addrs)
++	}
+ 	api.ResponseJSON(w, list)
+ }
+ 
++func isLocal(host string, addrs []net.Addr) *bool {
++	ip := net.ParseIP(host)
++	if ip == nil {
++		return nil
++	}
++	local := false
++	for _, addr := range addrs {
++		if n, ok := addr.(*net.IPNet); ok && n.Contains(ip) {
++			local = true
++		}
++	}
++	return &local
++}
++
++// apiLogout forgets the account's token, in memory and in the config file.
++func apiLogout(w http.ResponseWriter, r *http.Request) {
++	if r.Method != "POST" {
++		http.Error(w, "POST only", http.StatusMethodNotAllowed)
++		return
++	}
++	if !sameOrigin(r) {
++		http.Error(w, "cross-site request", http.StatusForbidden)
++		return
++	}
++
++	user := r.URL.Query().Get("id")
++
++	cloudsMu.Lock()
++	_, ok := tokens[user]
++	delete(tokens, user)
++	delete(clouds, user)
++	cloudsMu.Unlock()
++
++	if !ok {
++		http.Error(w, "unknown account", http.StatusNotFound)
++		return
++	}
++	if err := app.PatchConfig([]string{"xiaomi", user}, nil); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++	}
++}
++
+ func userRequest(query url.Values) requestFunc {
+ 	return func(apiURL, params string) ([]byte, error) {
+ 		return cloudRequest(query.Get("id"), query.Get("region"), apiURL, params)
+diff --git a/internal/xiaomi/cameras_test.go b/internal/xiaomi/cameras_test.go
+index 3365416..1dd00e0 100644
+--- a/internal/xiaomi/cameras_test.go
++++ b/internal/xiaomi/cameras_test.go
+@@ -3,11 +3,16 @@ package xiaomi
+ import (
+ 	"encoding/json"
+ 	"errors"
++	"net"
+ 	"net/http"
+ 	"net/http/httptest"
++	"os"
++	"path/filepath"
+ 	"reflect"
+ 	"strings"
+ 	"testing"
++
++	"github.com/AlexxIT/go2rtc/internal/app"
+ )
+ 
+ type fakeCloud map[string]string // apiURL or "apiURL params" => reply
+@@ -157,3 +162,44 @@ func TestSameOrigin(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestIsLocal(t *testing.T) {
++	_, home, _ := net.ParseCIDR("192.168.1.0/24")
++	addrs := []net.Addr{home}
++
++	if res := isLocal("192.168.1.20", addrs); res == nil || !*res {
++		t.Error("same network")
++	}
++	if res := isLocal("192.168.31.20", addrs); res == nil || *res {
++		t.Error("another network")
++	}
++	if isLocal("", addrs) != nil {
++		t.Error("no address means unknown")
++	}
++}
++
++func TestLogout(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "config.yaml")
++	if err := os.WriteFile(path, []byte("xiaomi:\n  \"1\": secret1\n  \"2\": secret2\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	app.ConfigPath = path
++	tokens = map[string]string{"1": "secret1", "2": "secret2"}
++	t.Cleanup(func() { app.ConfigPath, tokens = "", nil })
++
++	for i, want := range []int{http.StatusOK, http.StatusNotFound} {
++		w := httptest.NewRecorder()
++		apiLogout(w, httptest.NewRequest("POST", "/api/xiaomi/logout?id=1", nil))
++		if w.Code != want {
++			t.Errorf("call %d: status %d, want %d", i, w.Code, want)
++		}
++	}
++
++	b, _ := os.ReadFile(path)
++	if strings.Contains(string(b), "secret1") || !strings.Contains(string(b), "secret2") {
++		t.Errorf("config after logout: %s", b)
++	}
++	if len(tokens) != 1 {
++		t.Error("token stays in memory")
++	}
++}
+-- 
+2.43.0
+

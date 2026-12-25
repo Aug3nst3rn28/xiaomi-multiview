@@ -1,0 +1,27 @@
+name: Check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Page
+        run: for f in web/*.js demo/server.mjs; do node --check "$f"; done
+      - name: Engine source
+        run: |
+          git clone -q --depth 1 --branch v1.11.0 https://github.com/AlexxIT/go2rtc.git engine/src
+          git -C engine/src -c user.name=ci -c user.email=ci@localhost am "$PWD"/engine/patches/*.patch
+          cp -r web engine/config.*.yaml version engine/src/internal/multiview/files/
+      - name: Test and build
+        working-directory: engine/src
+        run: |
+          go test ./internal/xiaomi ./internal/streams ./pkg/xiaomi/...
+          GOOS=windows CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /tmp/Multiview.exe .

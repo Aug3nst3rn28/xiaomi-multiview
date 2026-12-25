@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Multiview</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%232b2e33'/><path d='M4 9h11v14H4zM17 9h11v14H17z' fill='%23f2b33d'/></svg>">
+    <link rel="stylesheet" href="app.css">
+</head>
+<body>
+    <header id="bar">
+        <h1>Multiview</h1>
+        <select id="room" aria-label="Room" hidden></select>
+        <div id="layouts" role="group" aria-label="Views on screen"></div>
+        <div id="pages" hidden>
+            <button id="previous" class="tool" aria-label="Previous page"></button>
+            <span id="page"></span>
+            <button id="next" class="tool" aria-label="Next page"></button>
+        </div>
+        <span id="count" role="status"></span>
+        <button id="report" class="button">Test report</button>
+        <button id="settings" class="button">Settings</button>
+        <button id="fullscreen" class="button">Full screen</button>
+    </header>
+    <p id="notice" role="alert" hidden></p>
+    <main id="wall">
+        <p id="empty" hidden>No camera in this room. Pick another room.</p>
+        <div id="message" hidden></div>
+    </main>
+    <dialog id="panel" aria-label="Panel"></dialog>
+    <div id="toast" role="status" hidden></div>
+    <script type="module" src="app.js"></script>
+</body>
+</html>

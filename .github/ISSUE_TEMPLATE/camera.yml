@@ -1,0 +1,22 @@
+name: A camera or a view does not work
+description: Also for models that are missing
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Camera name
+      placeholder: Xiaomi Smart Camera C300 Dual
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Test report
+      description: Press "Test report" in Multiview, then "Copy report". It has no names, IDs or addresses. Do not post config.yaml or debug logs.
+      render: text

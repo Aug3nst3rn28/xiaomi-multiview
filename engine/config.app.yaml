@@ -1,0 +1,20 @@
+# What the page may use from the engine. start.cmd loads this file after data/config.yaml,
+# so an update of the app brings its own list and your settings and login stay as they are.
+
+api:
+  allow_paths:                      # leaves out /api/config, which would show the token
+    - /
+    - /api
+    - /api/ws
+    - /api/streams
+    - /api/stream.mp4
+    - /api/xiaomi
+    - /api/xiaomi/cameras
+    - /api/xiaomi/prop
+    - /api/xiaomi/motor
+    - /api/xiaomi/lenses
+    - /api/xiaomi/logout
+    - /api/xiaomi/card
+    - /api/xiaomi/card/state
+    - /api/xiaomi/card/clip
+    - /api/xiaomi/card/close

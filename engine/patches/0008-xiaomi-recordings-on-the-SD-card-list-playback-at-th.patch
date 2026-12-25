@@ -1,0 +1,2137 @@
+From a63bf2bcbb67429f4bf5c0f89b0bb6b81723e67c Mon Sep 17 00:00:00 2001
+From: multiview <multiview@localhost>
+Date: Fri, 25 Dec 2026 16:43:09 +0800
+Subject: [PATCH 8/8] xiaomi: recordings on the SD card: list, playback at
+ three speeds, clips as files
+
+---
+ internal/xiaomi/card.go            | 339 +++++++++++
+ internal/xiaomi/xiaomi.go          |   1 +
+ pkg/xiaomi/miss/card.go            | 876 +++++++++++++++++++++++++++++
+ pkg/xiaomi/miss/card_test.go       | 497 ++++++++++++++++
+ pkg/xiaomi/miss/cs2/conn.go        |  77 ++-
+ pkg/xiaomi/miss/cs2/conn_test.go   |   2 +-
+ pkg/xiaomi/miss/cs2/remote_test.go |  36 +-
+ pkg/xiaomi/miss/fakecam_test.go    |  26 +
+ pkg/xiaomi/miss/shared_test.go     |   1 +
+ 9 files changed, 1826 insertions(+), 29 deletions(-)
+ create mode 100644 internal/xiaomi/card.go
+ create mode 100644 pkg/xiaomi/miss/card.go
+ create mode 100644 pkg/xiaomi/miss/card_test.go
+
+diff --git a/internal/xiaomi/card.go b/internal/xiaomi/card.go
+new file mode 100644
+index 0000000..14947e8
+--- /dev/null
++++ b/internal/xiaomi/card.go
+@@ -0,0 +1,339 @@
++package xiaomi
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/url"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/internal/api"
++	"github.com/AlexxIT/go2rtc/internal/streams"
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/miss"
++)
++
++// Recordings on a camera's SD card:
++//
++//	GET  /api/xiaomi/card?id=&region=&did=&model=[&ip=][&lens=2]   the list of clips
++//	GET  /api/xiaomi/card/state?id=&did=                           what the playback does
++//	GET  /api/xiaomi/card/clip?...&start=<seconds>[&lens=2]        one clip, MP4
++//	POST /api/xiaomi/card/close?id=&did=
++//
++// A recording plays as a stream with the source
++//
++//	xiaomi-card://<id>:<region>@<ip>?did=&model=&start=<clip>&offset=<seconds>&speed=<1|4|16>
++//
++// Each camera gets one connection for all of this. It closes 90 seconds after its last use.
++func initCard() {
++	api.HandleFunc("api/xiaomi/card", apiCard)
++	api.HandleFunc("api/xiaomi/card/state", apiCardState)
++	api.HandleFunc("api/xiaomi/card/clip", apiCardClip)
++	api.HandleFunc("api/xiaomi/card/close", apiCardClose)
++
++	streams.HandleFunc("xiaomi-card", func(rawURL string) (core.Producer, error) {
++		u, err := url.Parse(rawURL)
++		if err != nil {
++			return nil, err
++		}
++		query := u.Query()
++		start, err := strconv.ParseInt(query.Get("start"), 10, 64)
++		if err != nil {
++			return nil, errors.New("xiaomi: start is required")
++		}
++		offset, _ := strconv.ParseInt(query.Get("offset"), 10, 64)
++		speed, _ := strconv.Atoi(query.Get("speed"))
++		if speed != 4 && speed != 16 {
++			speed = 1
++		}
++
++		for _, name := range []string{"start", "offset", "speed"} {
++			query.Del(name)
++		}
++		u.RawQuery = query.Encode()
++
++		c, err := openCard(u)
++		if err != nil {
++			return nil, err
++		}
++		return c.card.Play(start, offset, speed)
++	})
++}
++
++type card struct {
++	card *miss.Card
++	used atomic.Int64
++
++	mu     sync.Mutex
++	second uint32 // storage channel of the second lens, once it is known
++}
++
++const cardIdle = 90 * time.Second
++
++// cardSlot lets several requests wait for the same connection.
++type cardSlot struct {
++	mu   sync.Mutex
++	card *card
++}
++
++var (
++	cards   = map[string]*cardSlot{}
++	cardsMu sync.Mutex
++)
++
++func getSlot(user, did string) *cardSlot {
++	cardsMu.Lock()
++	defer cardsMu.Unlock()
++	slot := cards[user+"/"+did]
++	if slot == nil {
++		slot = &cardSlot{}
++		cards[user+"/"+did] = slot
++	}
++	return slot
++}
++
++func (s *cardSlot) open() *card {
++	if s.card == nil {
++		return nil
++	}
++	select {
++	case <-s.card.card.Done():
++		s.card = nil
++		return nil
++	default:
++	}
++	s.card.used.Store(time.Now().Unix())
++	return s.card
++}
++
++func openCard(u *url.URL) (*card, error) {
++	did := u.Query().Get("did")
++	if did == "" || u.User == nil {
++		return nil, badRequest("id, region, did and model are required")
++	}
++
++	slot := getSlot(u.User.Username(), did)
++	slot.mu.Lock()
++	defer slot.mu.Unlock()
++
++	if c := slot.open(); c != nil {
++		return c, nil
++	}
++
++	address := *u
++	rawURL, err := getMissURL(&address)
++	if err != nil {
++		return nil, err
++	}
++	if address.Query().Get("vendor") == "" {
++		return nil, errors.New("xiaomi: recordings are not supported on this model")
++	}
++	conn, err := miss.OpenCard(rawURL)
++	if err != nil {
++		return nil, err
++	}
++
++	c := &card{card: conn}
++	c.used.Store(time.Now().Unix())
++	slot.card = c
++	go c.closeWhenIdle()
++	return c, nil
++}
++
++func (c *card) closeWhenIdle() {
++	ticker := time.NewTicker(5 * time.Second)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-c.card.Done():
++			return
++		case <-ticker.C:
++		}
++		if c.card.State().State != "live" {
++			c.used.Store(time.Now().Unix())
++		} else if time.Since(time.Unix(c.used.Load(), 0)) > cardIdle {
++			_ = c.card.Close()
++			return
++		}
++	}
++}
++
++// secondChannels are the storage channels where a second lens may be. A CW500 Dual uses
++// 10 (measured by lubos-hnanicek/xiaomi-camera-viewer).
++var secondChannels = []uint32{10, 1, 2}
++
++// index returns the clips of a lens and the storage channel they are in.
++func (c *card) index(ctx context.Context, second bool) (uint32, []miss.Clip, error) {
++	if !second {
++		clips, err := c.card.Index(ctx, 0)
++		return 0, clips, err
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	channels := secondChannels
++	if c.second != 0 {
++		channels = []uint32{c.second}
++	}
++	for _, channel := range channels {
++		clips, err := c.card.Index(ctx, channel)
++		if err != nil && !errors.Is(err, miss.ErrNoCard) {
++			return 0, nil, err
++		}
++		if len(clips) > 0 {
++			c.second = channel
++			return channel, clips, nil
++		}
++	}
++	return 0, nil, miss.ErrNoCard
++}
++
++func cardFromRequest(r *http.Request) (*card, error) {
++	query := r.URL.Query()
++	return openCard(&url.URL{
++		Scheme: "xiaomi",
++		User:   url.UserPassword(query.Get("id"), query.Get("region")),
++		Host:   query.Get("ip"),
++		RawQuery: url.Values{
++			"did": {query.Get("did")}, "model": {query.Get("model")},
++		}.Encode(),
++	})
++}
++
++func apiCard(w http.ResponseWriter, r *http.Request) {
++	if !sameOrigin(r) {
++		http.Error(w, "cross-site request", http.StatusForbidden)
++		return
++	}
++	c, err := cardFromRequest(r)
++	if err != nil {
++		cardError(w, err)
++		return
++	}
++	channel, clips, err := c.index(r.Context(), r.URL.Query().Get("lens") == "2")
++	if err != nil {
++		cardError(w, err)
++		return
++	}
++
++	// a full card has some 20 000 clips, so without names
++	list := make([][3]int64, len(clips))
++	for i, clip := range clips {
++		list[i] = [3]int64{clip.Start, clip.Duration}
++		if clip.Event {
++			list[i][2] = 1
++		}
++	}
++	api.ResponseJSON(w, map[string]any{"protocol": c.card.Protocol(), "channel": channel, "clips": list})
++}
++
++func apiCardState(w http.ResponseWriter, r *http.Request) {
++	query := r.URL.Query()
++	slot := getSlot(query.Get("id"), query.Get("did"))
++
++	// Opening a connection takes seconds, this answer must not wait for it.
++	state := miss.PlayState{State: "opening"}
++	if slot.mu.TryLock() {
++		state.State = "closed"
++		if c := slot.open(); c != nil {
++			state = c.card.State()
++		}
++		slot.mu.Unlock()
++	}
++	api.ResponseJSON(w, state)
++}
++
++func apiCardClip(w http.ResponseWriter, r *http.Request) {
++	if !sameOrigin(r) {
++		http.Error(w, "cross-site request", http.StatusForbidden)
++		return
++	}
++	query := r.URL.Query()
++	start, err := strconv.ParseInt(query.Get("start"), 10, 64)
++	if err != nil {
++		http.Error(w, "start is required", http.StatusBadRequest)
++		return
++	}
++	c, err := cardFromRequest(r)
++	if err != nil {
++		cardError(w, err)
++		return
++	}
++
++	var channel uint32
++	if query.Get("lens") == "2" {
++		c.mu.Lock()
++		channel = c.second
++		c.mu.Unlock()
++		if channel == 0 {
++			if channel, _, err = c.index(r.Context(), true); err != nil {
++				cardError(w, err)
++				return
++			}
++		}
++	}
++
++	sending := false
++	err = c.card.Clip(r.Context(), channel, start, func(size int) {
++		w.Header().Set("Content-Type", "video/mp4")
++		if size > 0 {
++			w.Header().Set("X-Clip-Size", strconv.Itoa(size))
++		}
++		sending = true
++	}, flushWriter{w})
++	c.used.Store(time.Now().Unix())
++
++	if err == nil {
++		return
++	}
++	log.Debug().Err(err).Msg("[xiaomi] clip")
++	if sending {
++		panic(http.ErrAbortHandler) // the only way to say that a file is not complete
++	}
++	cardError(w, err)
++}
++
++type flushWriter struct{ http.ResponseWriter }
++
++func (w flushWriter) Write(b []byte) (int, error) {
++	n, err := w.ResponseWriter.Write(b)
++	if f, ok := w.ResponseWriter.(http.Flusher); ok {
++		f.Flush()
++	}
++	return n, err
++}
++
++func apiCardClose(w http.ResponseWriter, r *http.Request) {
++	if r.Method != "POST" {
++		http.Error(w, "POST only", http.StatusMethodNotAllowed)
++		return
++	}
++	if !sameOrigin(r) {
++		http.Error(w, "cross-site request", http.StatusForbidden)
++		return
++	}
++	query := r.URL.Query()
++	slot := getSlot(query.Get("id"), query.Get("did"))
++	slot.mu.Lock()
++	defer slot.mu.Unlock()
++	if slot.card != nil {
++		_ = slot.card.card.Close()
++		slot.card = nil
++	}
++}
++
++func cardError(w http.ResponseWriter, err error) {
++	var bad badRequest
++	switch {
++	case errors.As(err, &bad):
++		http.Error(w, err.Error(), http.StatusBadRequest)
++	case errors.Is(err, miss.ErrNoCard), errors.Is(err, miss.ErrNoRecording):
++		http.Error(w, err.Error(), http.StatusNotFound)
++	default:
++		httpError(w, err)
++	}
++}
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index 7b8b5b9..07a1bcc 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -69,6 +69,7 @@ func Init() {
+ 	api.HandleFunc("api/xiaomi", apiXiaomi)
+ 	api.HandleFunc("api/xiaomi/motor", apiMotor)
+ 	initCameras()
++	initCard()
+ }
+ 
+ // apiMotor: POST /api/xiaomi/motor?src=<stream>&operation=<1 left|2 right|3 up|4 down>
+diff --git a/pkg/xiaomi/miss/card.go b/pkg/xiaomi/miss/card.go
+new file mode 100644
+index 0000000..a681279
+--- /dev/null
++++ b/pkg/xiaomi/miss/card.go
+@@ -0,0 +1,876 @@
++package miss
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"sort"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
++)
++
++// Recordings on the SD card. The list of clips and whole clips come over the file
++// channel, a running recording comes in place of the live video.
++//
++// Sources: Xiaomi Camera Viewer (the requests for the list, playback and speed, and the
++// clock in the media header) and lubos-hnanicek/xiaomi-camera-viewer, MIT (the file
++// channel, clips as files, the second lens).
++
++var (
++	ErrNoCard      = errors.New("miss: no answer about the SD card")
++	ErrNoRecording = errors.New("miss: the camera does not have this recording")
++)
++
++// Clip is one recorded file, usually a minute long.
++type Clip struct {
++	Start    int64 // seconds since 1970
++	Duration int64 // seconds
++	Event    bool  // something moved
++}
++
++// dataConn is a connection with a file channel.
++type dataConn interface {
++	WriteData(data []byte) error
++	ReadData() ([]byte, error)
++}
++
++// Card is a connection for recordings, apart from the live views.
++type Card struct {
++	client *Client
++	data   dataConn
++	ended  chan struct{}
++
++	dataMu     sync.Mutex // one request at a time
++	pieces     chan []byte
++	unfinished bool // the rest of an answer nobody waits for may still arrive
++
++	playMu  sync.Mutex
++	tickets atomic.Int32
++
++	mu    sync.Mutex
++	err   error
++	play  *playback
++	form  int // which wording of the playback request works here
++	clips []Clip
++	live  *time.Timer
++}
++
++func OpenCard(rawURL string) (*Card, error) {
++	client, err := NewClient(rawURL)
++	if err != nil {
++		return nil, err
++	}
++	data, ok := client.Conn.(dataConn)
++	if !ok {
++		_ = client.Close()
++		return nil, errors.New("miss: recordings are not supported over " + client.Protocol())
++	}
++
++	// The camera answers only while it sends video.
++	if err = client.StartMedia("", "sd", "1"); err != nil {
++		_ = client.Close()
++		return nil, err
++	}
++
++	c := &Card{client: client, data: data, ended: make(chan struct{}), pieces: make(chan []byte, 2000)}
++	go c.readMedia()
++	go c.readCommands()
++	go c.readData()
++	return c, nil
++}
++
++func (c *Card) Protocol() string { return c.client.Protocol() }
++
++// Done is closed when the connection has ended.
++func (c *Card) Done() <-chan struct{} { return c.ended }
++
++func (c *Card) Close() error {
++	_ = c.client.StopMedia()
++	c.end(os.ErrClosed)
++	return nil
++}
++
++func (c *Card) end(err error) {
++	c.mu.Lock()
++	if c.err != nil {
++		c.mu.Unlock()
++		return
++	}
++	c.err = err
++	play := c.play
++	c.mu.Unlock()
++
++	close(c.ended)
++	if play != nil {
++		play.end(err)
++	}
++	_ = c.client.Close()
++}
++
++func (c *Card) Err() error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.err
++}
++
++// --- files ---
++
++const (
++	fileClip  = 1
++	fileIndex = 6
++)
++
++var errSilence = errors.New("miss: the camera went silent")
++
++func (c *Card) readData() {
++	for {
++		data, err := c.data.ReadData()
++		if err != nil {
++			return // readMedia gets the same error
++		}
++		if data, err = crypto.Decode(data, c.client.key); err != nil || len(data) == 0 {
++			continue
++		}
++		select {
++		case c.pieces <- data:
++		case <-c.ended:
++			return
++		}
++	}
++}
++
++func (c *Card) piece(ctx context.Context, wait time.Duration) ([]byte, error) {
++	timer := time.NewTimer(wait)
++	defer timer.Stop()
++	select {
++	case data := <-c.pieces:
++		return data, nil
++	case <-timer.C:
++		return nil, errSilence
++	case <-c.ended:
++		return nil, c.Err()
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
++
++func (c *Card) ask(ctx context.Context, request []byte) error {
++	for c.unfinished {
++		if _, err := c.piece(ctx, 700*time.Millisecond); errors.Is(err, errSilence) {
++			c.unfinished = false
++		} else if err != nil {
++			return err
++		}
++	}
++	request, err := crypto.Encode(request, c.client.key)
++	if err != nil {
++		return err
++	}
++	return c.data.WriteData(request)
++}
++
++// answer waits for the first piece of an answer. It begins with the number of the
++// request and the size, everything after it is data.
++func (c *Card) answer(ctx context.Context, cmd uint32, wait time.Duration) (size int, data []byte, err error) {
++	for {
++		if data, err = c.piece(ctx, wait); err != nil {
++			return 0, nil, err
++		}
++		if len(data) >= 8 && binary.LittleEndian.Uint32(data) == cmd {
++			return int(binary.LittleEndian.Uint32(data[4:])), data[8:], nil
++		}
++	}
++}
++
++var answerTimeout = 8 * time.Second
++
++// Index lists the clips of one storage channel, oldest first. The main lens is channel 0.
++func (c *Card) Index(ctx context.Context, channel uint32) ([]Clip, error) {
++	c.dataMu.Lock()
++	defer c.dataMu.Unlock()
++
++	long := make([]byte, 32)
++	long[0], long[4] = fileIndex, 24
++	binary.LittleEndian.PutUint32(long[16:], channel)
++
++	requests := [][]byte{long}
++	if channel == 0 {
++		requests = [][]byte{{fileIndex, 0, 0, 0}, long} // the first one is what Xiaomi's app sends
++	}
++
++	for _, request := range requests {
++		if err := c.ask(ctx, request); err != nil {
++			return nil, err
++		}
++		data, err := c.index(ctx)
++		if errors.Is(err, errSilence) {
++			c.unfinished = true
++			continue
++		}
++		if err != nil {
++			c.unfinished = true
++			return nil, err
++		}
++
++		clips := parseIndex(data)
++		if channel == 0 && len(clips) > 0 {
++			c.mu.Lock()
++			c.clips = clips
++			c.mu.Unlock()
++		}
++		return clips, nil
++	}
++	return nil, ErrNoCard
++}
++
++func (c *Card) index(ctx context.Context) ([]byte, error) {
++	size, data, err := c.answer(ctx, fileIndex, answerTimeout)
++	if err != nil {
++		return nil, err
++	}
++	// Four bytes stand before the table. It is not certain that the size includes them.
++	for len(data) < size || size > 0 && (len(data)-4)%8 != 0 {
++		wait := answerTimeout
++		if len(data) >= size {
++			wait = 500 * time.Millisecond
++		}
++		piece, err := c.piece(ctx, wait)
++		if errors.Is(err, errSilence) && len(data) >= size {
++			break
++		}
++		if err != nil {
++			return nil, err
++		}
++		data = append(data, piece...)
++	}
++	return data, nil
++}
++
++func parseIndex(data []byte) []Clip {
++	const minStart = 1420070400 // 2015, unused places in the table hold nonsense
++	maxStart := time.Now().Unix() + 24*3600
++
++	var clips []Clip
++	for i := 4; i+8 <= len(data); i += 8 {
++		start := int64(binary.LittleEndian.Uint32(data[i:]))
++		about := binary.LittleEndian.Uint32(data[i+4:])
++		clip := Clip{Start: start, Duration: int64(about & 0xFF), Event: about&0x100 != 0}
++		if start < minStart || start > maxStart || clip.Duration == 0 || about>>24 == 1 {
++			continue
++		}
++		clips = append(clips, clip)
++	}
++
++	sort.Slice(clips, func(i, j int) bool { return clips[i].Start < clips[j].Start })
++
++	// The clip that is being recorded can be in the table twice.
++	unique := clips[:0]
++	for _, clip := range clips {
++		if n := len(unique); n > 0 && unique[n-1].Start == clip.Start {
++			unique[n-1] = clip
++			continue
++		}
++		unique = append(unique, clip)
++	}
++	return unique
++}
++
++// Clip copies one recorded file, an MP4, while it arrives. The function size is called
++// before the first byte, with 0 if the camera does not tell.
++func (c *Card) Clip(ctx context.Context, channel uint32, start int64, size func(int), w io.Writer) (err error) {
++	c.dataMu.Lock()
++	defer c.dataMu.Unlock()
++
++	request := make([]byte, 20)
++	request[0], request[4] = fileClip, 12
++	binary.LittleEndian.PutUint32(request[8:], uint32(start))
++	binary.LittleEndian.PutUint32(request[16:], channel)
++	if err = c.ask(ctx, request); err != nil {
++		return err
++	}
++	defer func() {
++		if err != nil {
++			c.unfinished = true
++		}
++	}()
++
++	total, data, err := c.answer(ctx, fileClip, answerTimeout)
++	if errors.Is(err, errSilence) {
++		return ErrNoRecording
++	}
++	if err != nil {
++		return err
++	}
++	if total < 4096 {
++		total = 0 // a receipt, the file follows without a size
++	}
++
++	var head []byte // before the first box
++	var file mp4File
++	for started := false; ; {
++		if !started {
++			head = append(head, data...)
++			if at := bytes.Index(head, []byte("ftyp")); at >= 4 {
++				started = true
++				data = head[at-4:]
++				size(total)
++			} else {
++				data = nil
++			}
++		}
++		if len(data) > 0 {
++			file.add(data)
++			if _, err = w.Write(data); err != nil {
++				return err
++			}
++			if file.whole() && (!file.fragmented || total > 0 && file.size >= total-64) {
++				return nil
++			}
++		}
++
++		// Without an end mark, silence is the end. The camera also pauses between
++		// fragments, so it must be a long one.
++		wait := 3 * time.Second
++		if !started {
++			wait = answerTimeout
++		}
++		data, err = c.piece(ctx, wait)
++		if errors.Is(err, errSilence) {
++			if !started {
++				return ErrNoRecording
++			}
++			c.unfinished = true
++			if file.whole() {
++				return nil
++			}
++			return fmt.Errorf("miss: the clip stopped after %d kB", file.size/1000)
++		}
++		if err != nil {
++			return err
++		}
++	}
++}
++
++// mp4File follows the boxes of a file to see its end.
++type mp4File struct {
++	size, next   int // next: where the next box starts
++	head         []byte
++	index, media bool
++	fragmented   bool
++}
++
++func (f *mp4File) add(data []byte) {
++	pos := f.size
++	f.size += len(data)
++	for f.next < f.size {
++		if from := f.next + len(f.head) - pos; from < len(data) {
++			n := min(16-len(f.head), len(data)-from)
++			f.head = append(f.head, data[from:from+n]...)
++		}
++		if len(f.head) < 8 {
++			return
++		}
++		size := int(binary.BigEndian.Uint32(f.head))
++		if size == 1 {
++			if len(f.head) < 16 {
++				return
++			}
++			size = int(binary.BigEndian.Uint64(f.head[8:]))
++		}
++		switch string(f.head[4:8]) {
++		case "moov":
++			f.index = true
++		case "mdat":
++			f.media = true
++		case "moof":
++			f.fragmented = true
++		}
++		f.head = f.head[:0]
++		if size < 8 {
++			size = 1 << 40 // until the end of the file, or nonsense
++		}
++		f.next += size
++	}
++}
++
++func (f *mp4File) whole() bool {
++	return f.index && f.media && f.next == f.size
++}
++
++// --- playback ---
++
++// The wordings of the playback request. Xiaomi's app names the clip, the second inside it
++// and no end. Some cameras want an end, and some know only the beginning of a clip.
++var playbackForms = []struct{ end, offset bool }{{false, true}, {true, true}, {true, false}}
++
++// Play starts a recording and returns it as a stream. It goes on through the clips that
++// follow, at 1, 4 or 16 times the speed. A new Play ends the one before.
++func (c *Card) Play(start, offset int64, speed int) (core.Producer, error) {
++	ticket := c.tickets.Add(1)
++	c.mu.Lock()
++	if c.play != nil {
++		c.play.end(os.ErrClosed) // it may be waiting for a picture
++	}
++	c.mu.Unlock()
++
++	c.playMu.Lock()
++	defer c.playMu.Unlock()
++
++	c.mu.Lock()
++	form := c.form
++	c.mu.Unlock()
++
++	var err error
++	for i := range playbackForms {
++		if ticket != c.tickets.Load() {
++			return nil, os.ErrClosed // the viewer has already moved on
++		}
++		number := (form + i) % len(playbackForms)
++		if number == 2 && offset == 0 && i > 0 {
++			continue // the same as number 1
++		}
++
++		var p *playback
++		if p, err = c.request(number, start, offset, speed); err != nil {
++			return nil, err
++		}
++
++		var prod *Producer
++		prod, err = newProducer(p, probeOptions{audio: speed == 1, patience: 1500 * time.Millisecond, timeout: answerTimeout})
++		if err == nil {
++			p.watched()
++			c.mu.Lock()
++			c.form = number
++			c.mu.Unlock()
++			return prod, nil
++		}
++		_ = p.Close()
++		if c.Err() != nil {
++			return nil, c.Err()
++		}
++	}
++	return nil, err
++}
++
++func (c *Card) request(form int, start, offset int64, speed int) (*playback, error) {
++	end := int64(0)
++	if playbackForms[form].end {
++		end = start + 6*3600
++	}
++	if !playbackForms[form].offset {
++		offset = 0
++	}
++
++	p := &playback{
++		card: c, form: form, start: start, want: start + offset, speed: speed,
++		packets: make(chan *Packet, 300), ended: make(chan struct{}), closed: make(chan struct{}),
++		position: start + offset, state: "starting",
++	}
++
++	c.mu.Lock()
++	if c.err != nil {
++		c.mu.Unlock()
++		return nil, c.err
++	}
++	old := c.play
++	c.play = p
++	if c.live != nil {
++		c.live.Stop()
++	}
++	c.mu.Unlock()
++	if old != nil {
++		old.end(os.ErrClosed)
++	}
++
++	data := binary.BigEndian.AppendUint32(nil, cmdPlaybackReq)
++	data = fmt.Appendf(data,
++		`{"sessionid":%d,"starttime":%d,"endtime":%d,"autoswitchtolive":1,"offset":%d,"speed":%d,"avchannelmerge":1}`,
++		start, start, end, offset, speed)
++	if err := c.client.WriteCommand(data); err != nil {
++		return nil, err
++	}
++	return p, nil
++}
++
++func (c *Card) readCommands() {
++	for {
++		cmd, data, err := c.client.ReadCommand()
++		if err != nil {
++			return
++		}
++		if cmd != cmdEncoded {
++			continue
++		}
++		if data, err = crypto.Decode(data, c.client.key); err != nil || len(data) < 4 {
++			continue
++		}
++		if binary.BigEndian.Uint32(data) != cmdPlaybackRes {
++			continue
++		}
++
++		var res struct {
++			ID     int64  `json:"id"`
++			Status string `json:"status"`
++		}
++		_ = json.Unmarshal(bytes.TrimRight(data[4:], "\x00\n "), &res)
++
++		c.mu.Lock()
++		p := c.play
++		c.mu.Unlock()
++		if p != nil && strings.Contains(res.Status, "notfound") && (res.ID == 0 || res.ID == p.start) {
++			p.refuse()
++		}
++	}
++}
++
++func (c *Card) readMedia() {
++	var played, marked bool // marked: even live pictures have the mark of a recording
++
++	for {
++		_ = c.client.SetDeadline(time.Now().Add(20 * time.Second))
++		pkt, err := c.client.ReadPacket()
++		if err != nil {
++			c.end(err)
++			return
++		}
++
++		c.mu.Lock()
++		p := c.play
++		clips := c.clips
++		c.mu.Unlock()
++
++		if p != nil {
++			played = true
++			p.take(pkt, clips, marked)
++		} else if !played {
++			marked = pkt.Flags&flagRecorded != 0
++		}
++	}
++}
++
++// State tells what the playback is doing.
++func (c *Card) State() PlayState {
++	c.mu.Lock()
++	p, err := c.play, c.err
++	c.mu.Unlock()
++	if p == nil {
++		if err != nil {
++			return PlayState{State: "failed", Error: err.Error()}
++		}
++		return PlayState{State: "live"}
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	state := PlayState{State: p.state, Position: p.position, Speed: p.speed, Clock: p.clocked, Request: p.form + 1}
++	if p.err != nil && p.state == "failed" {
++		state.Error = p.err.Error()
++	}
++	return state
++}
++
++type PlayState struct {
++	State    string `json:"state"`              // live, starting, playing, waiting, ended or failed
++	Position int64  `json:"position,omitempty"` // when the last picture was recorded
++	Speed    int    `json:"speed,omitempty"`
++	Error    string `json:"error,omitempty"`
++
++	// for the test report
++	Clock   bool `json:"clock"`   // the position comes from the pictures
++	Request int  `json:"request"` // which wording of the request worked
++}
++
++// flagRecorded marks pictures from the SD card.
++const flagRecorded = 1 << 11
++
++var errEnded = errors.New("miss: the recording has ended")
++
++// playback is one run of recorded video. It gives a producer one steady stream although
++// clips have gaps between them, their timestamps start again, and the speed varies.
++type playback struct {
++	card        *Card
++	form        int
++	start, want int64
++	speed       int
++
++	packets   chan *Packet
++	ended     chan struct{} // nothing more will come
++	endOnce   sync.Once
++	closed    chan struct{} // the viewer has left
++	closeOnce sync.Once
++	deadline  time.Time
++
++	mu       sync.Mutex
++	state    string
++	err      error
++	position int64
++	clocked  bool
++	viewed   bool // a producer has taken over
++
++	// The rest belongs to readMedia.
++	running  bool
++	marked   bool // recorded pictures of this camera have the mark
++	live     bool // there was live video after the request
++	asked    time.Time
++	broken   bool
++	previous uint64 // timestamp of the last picture from the camera
++	step     uint64
++	out      uint64
++	began    time.Time
++	base     uint64
++	clip     int64 // start of the clip that is playing
++}
++
++func (p *playback) take(pkt *Packet, clips []Clip, liveMarked bool) {
++	video := pkt.CodecID == codecH264 || pkt.CodecID == codecH265
++
++	if !p.running {
++		if !video {
++			return
++		}
++		begins := p.begins(pkt, liveMarked)
++		p.previous = pkt.Timestamp
++		if !begins || paramSets(pkt) == nil {
++			return
++		}
++		p.running = true
++		p.began = time.Now()
++		p.base, p.clip, p.step = pkt.Timestamp, p.start, 50
++	}
++
++	if !video {
++		if p.speed == 1 && !p.broken {
++			p.push(pkt)
++		}
++		return
++	}
++
++	// After its last clip the camera goes back to live video.
++	if p.marked && pkt.Flags&flagRecorded == 0 || !p.marked && p.isLive(pkt) {
++		p.finish()
++		return
++	}
++
++	back := pkt.Timestamp < p.previous
++	p.follow(pkt, back, clips)
++
++	if p.speed == 1 {
++		if step := pkt.Timestamp - p.previous; !back && step > 0 && step < 1000 {
++			p.step = step
++		}
++		if pkt.Timestamp != p.previous || p.out > 0 {
++			p.out += p.step
++		}
++	} else {
++		// The camera decides which pictures it leaves out and how fast it sends the rest.
++		p.out = max(p.out+1, uint64(time.Since(p.began).Milliseconds()))
++	}
++	p.previous = pkt.Timestamp
++
++	if p.broken && paramSets(pkt) == nil {
++		return
++	}
++	copied := *pkt
++	copied.Timestamp = p.out
++	p.broken = !p.push(&copied)
++}
++
++// begins tells if this is the recording that was asked for, and not live video or the
++// rest of the recording before.
++func (p *playback) begins(pkt *Packet, liveMarked bool) bool {
++	if p.asked.IsZero() {
++		p.asked = time.Now()
++	}
++	clock := p.clock(pkt)
++	near := clock >= p.start-5 && clock <= p.want+90
++
++	// A camera counts live video from its start, and every clip from zero.
++	back := p.previous > pkt.Timestamp+5000
++
++	if !liveMarked && pkt.Flags&flagRecorded != 0 {
++		p.marked = true
++		return near || clock == 0 && (p.live || back) || time.Since(p.asked) > 1500*time.Millisecond
++	}
++	p.live = true
++	return near || back
++}
++
++func (p *playback) isLive(pkt *Packet) bool {
++	now := time.Now().Unix()
++	return pkt.Time > 0 && int64(pkt.Time) > now-30 && p.position < now-300
++}
++
++// clock returns when the picture was taken, or 0 if the camera does not tell. Some put the
++// present time into recorded pictures.
++func (p *playback) clock(pkt *Packet) int64 {
++	clock, now := int64(pkt.Time), time.Now().Unix()
++	if clock < 1420070400 || clock > now+3600 || clock > now-30 && p.want < now-300 {
++		return 0
++	}
++	return clock
++}
++
++// follow keeps the position, by the clock in the pictures or by the length of the clips.
++func (p *playback) follow(pkt *Packet, back bool, clips []Clip) {
++	position := p.clock(pkt)
++	clocked := position != 0
++	if !clocked {
++		if back {
++			next := sort.Search(len(clips), func(i int) bool { return clips[i].Start > p.clip })
++			if next < len(clips) {
++				p.clip = clips[next].Start
++			}
++			p.base = pkt.Timestamp
++		}
++		position = p.clip + int64(pkt.Timestamp-p.base)/1000
++		if p.clip == p.start {
++			position += p.want - p.start
++		}
++	}
++
++	p.mu.Lock()
++	p.position, p.clocked = position, clocked
++	p.state = "playing"
++	p.mu.Unlock()
++}
++
++func (p *playback) push(pkt *Packet) bool {
++	select {
++	case p.packets <- pkt:
++		return true
++	default:
++		return false
++	}
++}
++
++func (p *playback) refuse() {
++	p.mu.Lock()
++	starting := p.state == "starting"
++	p.mu.Unlock()
++	if starting {
++		p.end(ErrNoRecording)
++	}
++}
++
++// finish: the camera has nothing more.
++func (p *playback) finish() { p.end(errEnded) }
++
++func (p *playback) end(err error) {
++	p.endOnce.Do(func() {
++		p.mu.Lock()
++		p.err = err
++		p.mu.Unlock()
++		close(p.ended)
++	})
++}
++
++func (p *playback) setState(state string) {
++	p.mu.Lock()
++	p.state = state
++	p.mu.Unlock()
++}
++
++// watched tells that a producer has taken over. From now on an error must not end the
++// stream: go2rtc would open it again, and the recording would start from the beginning.
++func (p *playback) watched() {
++	p.mu.Lock()
++	p.viewed = true
++	p.mu.Unlock()
++}
++
++func (p *playback) ReadPacket() (*Packet, error) {
++	timer := time.NewTimer(time.Until(p.deadline))
++	defer timer.Stop()
++
++	for {
++		select { // first what has already arrived
++		case pkt := <-p.packets:
++			return pkt, nil
++		default:
++		}
++
++		p.mu.Lock()
++		viewed, err := p.viewed, p.err
++		p.mu.Unlock()
++
++		select {
++		case pkt := <-p.packets:
++			return pkt, nil
++
++		case <-timer.C:
++			if !viewed {
++				return nil, os.ErrDeadlineExceeded
++			}
++			p.setState("waiting")
++
++		case <-p.ended:
++			if err == nil {
++				continue // it ended just now, there may be a last packet
++			}
++			if !viewed {
++				return nil, err
++			}
++			if errors.Is(err, errEnded) {
++				p.setState("ended")
++			} else {
++				p.setState("failed")
++			}
++			<-p.closed
++			return nil, os.ErrClosed
++
++		case <-p.closed:
++			return nil, os.ErrClosed
++		}
++	}
++}
++
++func (p *playback) SetDeadline(t time.Time) error {
++	p.deadline = t
++	return nil
++}
++
++func (p *playback) StopMedia() error { return nil }
++
++func (p *playback) Close() error {
++	p.closeOnce.Do(func() { close(p.closed) })
++
++	c := p.card
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.play != p {
++		return nil // another playback has taken its place
++	}
++	c.play = nil
++	if c.err != nil {
++		return nil
++	}
++	// Back to live video, unless the viewer only moves to another place.
++	c.live = time.AfterFunc(time.Second, func() {
++		c.mu.Lock()
++		idle := c.play == nil && c.err == nil
++		c.mu.Unlock()
++		if idle {
++			_ = c.client.StartMedia("", "sd", "1")
++		}
++	})
++	return nil
++}
++
++func (p *playback) Protocol() string     { return p.card.client.Protocol() }
++func (p *playback) RemoteAddr() net.Addr { return p.card.client.RemoteAddr() }
++func (p *playback) Version() string      { return p.card.client.Version() + ", SD card" }
++
++func (p *playback) Motor(int) error                 { return errors.New("miss: a recording cannot move") }
++func (p *playback) StartSpeaker() error             { return errors.New("miss: a recording cannot listen") }
++func (p *playback) SpeakerCodec() uint32            { return 0 }
++func (p *playback) WriteAudio(uint32, []byte) error { return nil }
+diff --git a/pkg/xiaomi/miss/card_test.go b/pkg/xiaomi/miss/card_test.go
+new file mode 100644
+index 0000000..28a4f73
+--- /dev/null
++++ b/pkg/xiaomi/miss/card_test.go
+@@ -0,0 +1,497 @@
++package miss
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
++	"github.com/pion/rtp"
++)
++
++// fakeCard is the SD card of a fakeCamera: clips of one minute, played 60 times as fast,
++// so that the tests are quick. Every picture names the second it was recorded in.
++type fakeCard struct {
++	clips map[uint32][]Clip // by storage channel
++	mp4   []byte
++
++	// how cameras differ
++	needsLong bool // wants the long wording for the list
++	needsEnd  bool // finds nothing without an end time
++	noOffset  bool // finds nothing with an offset
++	noMark    bool // recorded pictures have no mark
++	noClock   bool // ... and no clock
++	noReply   bool // does not answer 0x10D
++	noSize    bool // sends files without their size
++	silent    bool
++
++	run      atomic.Int32 // a new number ends the recording before
++	busy     atomic.Bool
++	requests atomic.Pointer[[]string]
++}
++
++func minutes(from int64, count int, gapAfter int) (clips []Clip) {
++	for i := range count {
++		if i == gapAfter {
++			from += 600
++		}
++		clips = append(clips, Clip{Start: from, Duration: 60, Event: i%3 == 0})
++		from += 60
++	}
++	return clips
++}
++
++func (f *fakeCard) file(request []byte, send func([]byte)) {
++	if f.silent {
++		return
++	}
++	cmd := binary.LittleEndian.Uint32(request)
++
++	pieces := func(size int, data []byte) {
++		head := binary.LittleEndian.AppendUint32(nil, cmd)
++		data = append(binary.LittleEndian.AppendUint32(head, uint32(size)), data...)
++		for len(data) > 0 {
++			n := min(len(data), 1400)
++			send(data[:n])
++			data = data[n:]
++		}
++	}
++
++	switch cmd {
++	case fileIndex:
++		channel := uint32(0)
++		if len(request) >= 20 {
++			channel = binary.LittleEndian.Uint32(request[16:])
++		} else if f.needsLong {
++			return
++		}
++		clips := f.clips[channel]
++		if clips == nil {
++			return
++		}
++		table := make([]byte, 4)
++		add := func(start, about uint32) {
++			table = binary.LittleEndian.AppendUint32(table, start)
++			table = binary.LittleEndian.AppendUint32(table, about)
++		}
++		for i := len(clips) - 1; i >= 0; i-- { // in no useful order
++			about := uint32(clips[i].Duration)
++			if clips[i].Event {
++				about |= 0x100
++			}
++			add(uint32(clips[i].Start), about)
++		}
++		add(uint32(clips[0].Start), 60)       // twice
++		add(0, 0)                             // never used
++		add(uint32(clips[0].Start-60), 1<<24) // deleted
++		add(0xFFFFFFFF, 0xFFFFFFFF)
++		pieces(len(table)-4, table)
++
++	case fileClip:
++		start := int64(binary.LittleEndian.Uint32(request[8:]))
++		channel := binary.LittleEndian.Uint32(request[16:])
++		for _, clip := range f.clips[channel] {
++			if clip.Start == start {
++				size := len(f.mp4)
++				if f.noSize {
++					send([]byte{fileClip, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
++					for data := f.mp4; len(data) > 0; {
++						n := min(len(data), 1400)
++						send(data[:n])
++						data = data[n:]
++					}
++					return
++				}
++				pieces(size+4, append(make([]byte, 4), f.mp4...))
++				return
++			}
++		}
++		send([]byte{fileClip, 0, 0, 0, 4, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF})
++	}
++}
++
++func (f *fakeCard) play(body, key []byte, send func(byte, []byte), stop chan struct{}) {
++	var list []string
++	if old := f.requests.Load(); old != nil {
++		list = append(list, *old...)
++	}
++	list = append(list, string(body))
++	f.requests.Store(&list)
++
++	var req struct{ Sessionid, Starttime, Endtime, Offset, Speed int64 }
++	_ = json.Unmarshal(body, &req)
++
++	at := -1
++	for i, clip := range f.clips[0] {
++		if clip.Start == req.Starttime && (!f.needsEnd || req.Endtime > 0) && (!f.noOffset || req.Offset == 0) {
++			at = i
++		}
++	}
++	reply := func(status string) {
++		if f.noReply {
++			return
++		}
++		data, _ := crypto.Encode(fmt.Appendf([]byte{0, 0, 1, 0x0E}, `{"id":%d,"status":"%s","starttime":%d}`+"\x00", req.Sessionid, status, req.Starttime), key)
++		send(0, append([]byte{0, 0, 0x10, 1}, data...))
++	}
++	if at < 0 {
++		reply("filenotfound")
++		return
++	}
++	reply("filefound")
++
++	run := f.run.Add(1)
++	go func() {
++		time.Sleep(30 * time.Millisecond) // the old picture goes on for a moment
++		f.busy.Store(true)
++		defer func() {
++			if f.run.Load() == run {
++				f.busy.Store(false) // back to live
++			}
++		}()
++		second := req.Offset
++		for _, clip := range f.clips[0][at:] {
++			for ; second < clip.Duration; second++ {
++				for part := range 4 {
++					if f.run.Load() != run {
++						return
++					}
++					select {
++					case <-stop:
++						return
++					case <-time.After(4 * time.Millisecond):
++					}
++					name := fmt.Sprintf("time=%d;", clip.Start+second)
++					frame := "\x00\x00\x00\x01\x02\x01" + name
++					if part == 0 {
++						frame = "\x00\x00\x00\x01\x40\x01vps\x00\x00\x00\x01\x42\x01sps\x00\x00\x00\x01\x44\x01pps\x00\x00\x00\x01\x26\x01" + name
++					}
++					send(2, f.packet(key, codecH265, frame, uint64(second*1000+int64(part)*250), clip.Start+second))
++				}
++				send(2, f.packet(key, codecPCMA, strings.Repeat("a", 320), uint64(second*1000), clip.Start+second))
++			}
++			second = 0
++		}
++	}()
++}
++
++func (f *fakeCard) packet(key []byte, codec uint32, data string, ts uint64, clock int64) []byte {
++	payload, _ := crypto.Encode([]byte(data), key)
++	hdr := make([]byte, hdrSize)
++	binary.LittleEndian.PutUint32(hdr, uint32(len(payload)))
++	binary.LittleEndian.PutUint32(hdr[4:], codec)
++	flags := uint32(flagRecorded)
++	if f.noMark {
++		flags = 0
++	}
++	if f.noClock {
++		clock = 0
++	}
++	binary.LittleEndian.PutUint32(hdr[12:], flags)
++	binary.LittleEndian.PutUint64(hdr[16:], ts)
++	binary.LittleEndian.PutUint32(hdr[24:], uint32(clock))
++	return append(hdr, payload...)
++}
++
++func box(name string, size int) []byte {
++	data := binary.BigEndian.AppendUint32(nil, uint32(size+8))
++	return append(append(data, name...), bytes.Repeat([]byte{name[0]}, size)...)
++}
++
++func newCard(t *testing.T, set func(*fakeCard)) (*fakeCard, *Card) {
++	t.Helper()
++	now := time.Now().Unix()
++	fake := &fakeCard{
++		clips: map[uint32][]Clip{0: minutes(now-90000, 400, 5), 10: minutes(now-90017, 300, 7)},
++		mp4:   bytes.Join([][]byte{box("ftyp", 16), box("mdat", 300000), box("moov", 5000)}, nil),
++	}
++	if set != nil {
++		set(fake)
++	}
++	cam := newFakeCamera(t)
++	cam.card = fake
++	card, err := OpenCard(cam.url(t, ""))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = card.Close(); cam.waitIdle(t) })
++	return fake, card
++}
++
++func TestCardIndex(t *testing.T) {
++	for name, set := range map[string]func(*fakeCard){
++		"short request": nil,
++		"long request":  func(f *fakeCard) { f.needsLong = true },
++	} {
++		t.Run(name, func(t *testing.T) {
++			fake, card := newCard(t, set)
++			for _, channel := range []uint32{0, 10} {
++				clips, err := card.Index(context.Background(), channel)
++				if err != nil {
++					t.Fatal(err)
++				}
++				want := fake.clips[channel]
++				if len(clips) != len(want) {
++					t.Fatalf("channel %d: %d clips, want %d", channel, len(clips), len(want))
++				}
++				for i := range want {
++					if clips[i].Start != want[i].Start || clips[i].Duration != 60 || i > 0 && clips[i].Event != want[i].Event {
++						t.Fatalf("clip %d: %+v, want %+v", i, clips[i], want[i])
++					}
++				}
++			}
++			if _, err := card.Index(context.Background(), 1); !errors.Is(err, ErrNoCard) {
++				t.Errorf("a channel without recordings: %v", err)
++			}
++		})
++	}
++}
++
++func TestCardClip(t *testing.T) {
++	fragmented := bytes.Join([][]byte{box("ftyp", 16), box("moov", 900), box("moof", 200), box("mdat", 50000), box("moof", 200), box("mdat", 40000)}, nil)
++	for name, set := range map[string]func(*fakeCard){
++		"with size":    nil,
++		"without size": func(f *fakeCard) { f.noSize = true },
++		"in fragments": func(f *fakeCard) { f.mp4 = fragmented },
++		"both":         func(f *fakeCard) { f.mp4, f.noSize = fragmented, true },
++	} {
++		t.Run(name, func(t *testing.T) {
++			fake, card := newCard(t, set)
++			var file bytes.Buffer
++			// one after another, or the end of the first one would spoil the second
++			for _, channel := range []uint32{0, 10} {
++				file.Reset()
++				if err := card.Clip(context.Background(), channel, fake.clips[channel][3].Start, func(int) {}, &file); err != nil {
++					t.Fatal(err)
++				}
++				if !bytes.Equal(file.Bytes(), fake.mp4) {
++					t.Errorf("%d bytes, want %d", file.Len(), len(fake.mp4))
++				}
++			}
++			if err := card.Clip(context.Background(), 0, 1500000000, func(int) {}, &file); !errors.Is(err, ErrNoRecording) {
++				t.Errorf("a clip that does not exist: %v", err)
++			}
++			// Someone who stops in the middle must not spoil what comes next.
++			ctx, cancel := context.WithCancel(context.Background())
++			_ = card.Clip(ctx, 0, fake.clips[0][4].Start, func(int) { cancel() }, &file)
++			if clips, err := card.Index(context.Background(), 0); err != nil || len(clips) != 400 {
++				t.Errorf("the list after a cancelled clip: %d clips, %v", len(clips), err)
++			}
++		})
++	}
++}
++
++// viewer plays a recording and notes the seconds it has seen.
++type viewer struct {
++	prod   *Producer
++	audio  atomic.Int32
++	times  chan int64
++	stamps chan uint32
++}
++
++func (v *viewer) next(t *testing.T) int64 {
++	t.Helper()
++	select {
++	case at := <-v.times:
++		return at
++	case <-time.After(3 * time.Second):
++		t.Fatal("no picture")
++	}
++	return 0
++}
++
++func playCard(t *testing.T, card *Card, start, offset int64, speed int) *viewer {
++	t.Helper()
++	prod, err := card.Play(start, offset, speed)
++	if err != nil {
++		t.Fatal(err)
++	}
++	v := &viewer{prod: prod.(*Producer), times: make(chan int64, 100000), stamps: make(chan uint32, 100000)}
++	for _, media := range v.prod.Medias {
++		if media.Direction != core.DirectionRecvonly {
++			continue
++		}
++		track, _ := v.prod.GetTrack(media, media.Codecs[0])
++		sender := core.NewSender(media, track.Codec)
++		sender.Handler = func(pkt *rtp.Packet) {
++			if media.Kind == core.KindAudio {
++				v.audio.Add(1)
++				return
++			}
++			_, after, ok := strings.Cut(string(pkt.Payload), "time=")
++			if !ok {
++				t.Error("a live picture in a recording")
++				return
++			}
++			var at int64
++			_, _ = fmt.Sscanf(after, "%d;", &at)
++			v.times <- at
++			v.stamps <- pkt.Timestamp
++		}
++		sender.HandleRTP(track)
++	}
++	go func() { _ = v.prod.Start() }()
++	return v
++}
++
++func TestCardPlay(t *testing.T) {
++	for name, test := range map[string]struct {
++		set   func(*fakeCard)
++		early bool // starts at the beginning of the clip
++	}{
++		"like Xiaomi's app":    {nil, false},
++		"camera without marks": {func(f *fakeCard) { f.noMark = true }, false},
++		"without clock":        {func(f *fakeCard) { f.noClock = true }, false},
++		"without both":         {func(f *fakeCard) { f.noMark, f.noClock = true, true }, false},
++		"without reply":        {func(f *fakeCard) { f.noReply = true }, false},
++		"needs an end":         {func(f *fakeCard) { f.needsEnd = true }, false},
++		"only whole clips":     {func(f *fakeCard) { f.needsEnd, f.noOffset = true, true }, true},
++	} {
++		t.Run(name, func(t *testing.T) {
++			fake, card := newCard(t, test.set)
++			clips, err := card.Index(context.Background(), 0)
++			if err != nil {
++				t.Fatal(err)
++			}
++			time.Sleep(50 * time.Millisecond) // live pictures come first
++
++			// the clip before a gap of ten minutes, from its 50th second
++			v := playCard(t, card, clips[4].Start, 50, 1)
++			first, want := v.next(t), clips[4].Start+50
++			if test.early {
++				want = clips[4].Start
++			}
++			if first < want || first > want+2 {
++				t.Errorf("starts at %d, want %d", first-clips[4].Start, want-clips[4].Start)
++			}
++
++			// over the gap into the next clip
++			last := first
++			for last < clips[5].Start+3 {
++				at := v.next(t)
++				if at < last || at-last > 1 && at != clips[5].Start {
++					t.Fatalf("from %d to %d", last-clips[4].Start, at-clips[4].Start)
++				}
++				last = at
++			}
++			if state := card.State(); state.State != "playing" || state.Position < last || state.Position > last+3 || state.Clock == fake.noClock {
++				t.Errorf("state %+v, last picture %d", state, last)
++			}
++
++			// for the player it is one steady stream
++			for before := <-v.stamps; len(v.stamps) > 0; {
++				now := <-v.stamps
++				if step := now - before; step != 90000/4 {
++					t.Fatalf("a step of %d ms", step/90)
++				}
++				before = now
++			}
++			if v.audio.Load() == 0 {
++				t.Error("no sound")
++			}
++
++			// somewhere else, while the first one still plays
++			v2 := playCard(t, card, clips[100].Start, 0, 1)
++			_ = v.prod.Stop()
++			if at := v2.next(t); at < clips[100].Start || at > clips[100].Start+2 {
++				t.Errorf("after a jump: %d, want %d", at, clips[100].Start)
++			}
++			_ = v2.prod.Stop()
++			if state := card.State(); state.State != "live" {
++				t.Errorf("after the end: %+v", state)
++			}
++		})
++	}
++}
++
++func TestCardPlayFast(t *testing.T) {
++	_, card := newCard(t, nil)
++	clips, _ := card.Index(context.Background(), 0)
++
++	v := playCard(t, card, clips[10].Start, 0, 16)
++	defer v.prod.Stop()
++	for range 100 {
++		v.next(t)
++	}
++	began := time.Now()
++	first := <-v.stamps
++	var last uint32
++	for range 90 {
++		last = <-v.stamps
++	}
++	// The pictures come every 4 ms or so, whatever their own timestamps say.
++	if ms := (last - first) / 90; ms < 200 || ms > 1500 {
++		t.Errorf("90 pictures in %d ms", ms)
++	}
++	if time.Since(began) > time.Second || v.audio.Load() != 0 {
++		t.Error("sound at 16 times the speed")
++	}
++	if card.State().Speed != 16 {
++		t.Errorf("%+v", card.State())
++	}
++}
++
++func TestCardEnds(t *testing.T) {
++	_, card := newCard(t, nil)
++	clips, _ := card.Index(context.Background(), 0)
++
++	last := clips[len(clips)-1]
++	v := playCard(t, card, last.Start, 55, 1)
++	for range 18 {
++		v.next(t)
++	}
++	for i := 0; card.State().State != "ended"; i++ {
++		if i == 100 {
++			t.Fatalf("%+v", card.State())
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++
++	// The producer must stay: go2rtc would open it again and play from the start.
++	done := make(chan struct{})
++	go func() { _ = v.prod.Stop(); close(done) }()
++	<-done
++
++	if _, err := card.Play(1500000000, 0, 1); !errors.Is(err, ErrNoRecording) {
++		t.Errorf("a recording that does not exist: %v", err)
++	}
++}
++
++func TestCardSilent(t *testing.T) {
++	_, card := newCard(t, func(f *fakeCard) { f.silent = true })
++	start := time.Now()
++	if _, err := card.Index(context.Background(), 0); !errors.Is(err, ErrNoCard) {
++		t.Errorf("got %v", err)
++	}
++	if time.Since(start) > 3*time.Second {
++		t.Error("too slow")
++	}
++}
++
++// Dragging along the timeline asks for one place after another. Only the last one counts.
++func TestCardManyJumps(t *testing.T) {
++	_, card := newCard(t, func(f *fakeCard) { f.noReply = true })
++	clips, _ := card.Index(context.Background(), 0)
++
++	began := time.Now()
++	for range 5 {
++		go func() { _, _ = card.Play(1500000000, 0, 1) }() // the camera says nothing
++		time.Sleep(20 * time.Millisecond)
++	}
++	v := playCard(t, card, clips[50].Start, 0, 1)
++	defer v.prod.Stop()
++	if at := v.next(t); at < clips[50].Start || at > clips[50].Start+2 {
++		t.Errorf("plays %d, want %d", at, clips[50].Start)
++	}
++	if took := time.Since(began); took > 800*time.Millisecond {
++		t.Errorf("took %s, the old requests are in the way", took)
++	}
++}
+diff --git a/pkg/xiaomi/miss/cs2/conn.go b/pkg/xiaomi/miss/cs2/conn.go
+index 37e8d7a..18f49cf 100644
+--- a/pkg/xiaomi/miss/cs2/conn.go
++++ b/pkg/xiaomi/miss/cs2/conn.go
+@@ -4,6 +4,7 @@ import (
+ 	"bufio"
+ 	"bytes"
+ 	"encoding/binary"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net"
+@@ -24,6 +25,7 @@ func Dial(host, transport string) (*Conn, error) {
+ func newConn(conn net.Conn) *Conn {
+ 	_, isTCP := conn.(*tcpConn)
+ 
++	// Channel 1 - files from the SD card, only after a request for one.
+ 	// Channel 2 - media. Some devices (hub mxiang.camera.mwc10) send audio
+ 	// on channel 3, so it shares the output queue with channel 2.
+ 	media := newDataChannel(250, 100)
+@@ -34,7 +36,7 @@ func newConn(conn net.Conn) *Conn {
+ 		Conn:  conn,
+ 		isTCP: isTCP,
+ 		channels: [4]*dataChannel{
+-			newDataChannel(0, 10), nil, media, audio,
++			newDataChannel(0, 10), newDataChannel(250, 2000), media, audio,
+ 		},
+ 		done: make(chan struct{}),
+ 	}
+@@ -50,12 +52,13 @@ type Conn struct {
+ 
+ 	err    error
+ 	seqCh0 uint16
++	seqCh1 uint16
+ 	seqCh3 uint16
+ 
+ 	channels [dataChannels]*dataChannel
+ 
+ 	cmdMu  sync.Mutex
+-	cmdAck func()
++	cmdAck atomic.Pointer[func()]
+ 
+ 	done chan struct{} // closed when the worker exits
+ }
+@@ -126,6 +129,7 @@ func handshake(host, transport string, id *deviceID) (net.Conn, error) {
+ func (c *Conn) worker() {
+ 	defer func() {
+ 		c.channels[0].Close()
++		c.channels[1].Close()
+ 		c.channels[2].Close()
+ 		close(c.done)
+ 	}()
+@@ -191,8 +195,8 @@ func (c *Conn) worker() {
+ 			_, _ = c.Conn.Write([]byte{magic, msgPong, 0, 0})
+ 		case msgPong, msgP2PRdyUDP, msgP2PRdyTCP, msgClose, msgCloseAck: // skip it
+ 		case msgDrwAck: // only for UDP
+-			if c.cmdAck != nil {
+-				c.cmdAck()
++			if ack := c.cmdAck.Load(); ack != nil {
++				(*ack)()
+ 			}
+ 		default:
+ 			fmt.Fprintf(os.Stderr, "%s: unknown msg: %x\n", "cs2", buf[:n])
+@@ -235,7 +239,10 @@ func (c *Conn) ReadCommand() (cmd uint32, data []byte, err error) {
+ 	if !ok {
+ 		return 0, nil, c.Error()
+ 	}
+-	cmd = binary.LittleEndian.Uint32(buf)
++	if len(buf) < 4 {
++		return 0, nil, fmt.Errorf("%s: short command", "cs2")
++	}
++	cmd = binary.BigEndian.Uint32(buf) // like marshalCmd
+ 	data = buf[4:]
+ 	return
+ }
+@@ -244,6 +251,41 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+ 	c.cmdMu.Lock()
+ 	defer c.cmdMu.Unlock()
+ 
++	req := marshalCmd(0, c.seqCh0, cmd, data)
++	c.seqCh0++
++
++	if err := c.writeUntilAck(req); err != nil {
++		return fmt.Errorf("%s: can't send command %d: %w", "cs2", cmd, err)
++	}
++	return nil
++}
++
++// WriteData sends a request to the file channel.
++func (c *Conn) WriteData(data []byte) error {
++	c.cmdMu.Lock()
++	defer c.cmdMu.Unlock()
++
++	req := marshalData(1, c.seqCh1, data)
++	c.seqCh1++
++
++	if err := c.writeUntilAck(req); err != nil {
++		return fmt.Errorf("%s: can't send file request: %w", "cs2", err)
++	}
++	return nil
++}
++
++// ReadData returns the next piece from the file channel.
++func (c *Conn) ReadData() ([]byte, error) {
++	data, ok := c.channels[1].Pop()
++	if !ok {
++		return nil, c.Error()
++	}
++	return data, nil
++}
++
++var errNoAck = errors.New("no answer")
++
++func (c *Conn) writeUntilAck(req []byte) error {
+ 	// The worker is the only reader of the socket. Once it has exited no ACK
+ 	// can arrive, so retrying for 5 seconds only stalls the caller (e.g. Stop()
+ 	// during a stream reconnect, which delays the new session).
+@@ -253,9 +295,6 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+ 	default:
+ 	}
+ 
+-	req := marshalCmd(0, c.seqCh0, cmd, data)
+-	c.seqCh0++
+-
+ 	if c.isTCP {
+ 		_, err := c.Conn.Write(req)
+ 		return err
+@@ -267,10 +306,11 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+ 	timeout := time.NewTicker(time.Second)
+ 	defer timeout.Stop()
+ 
+-	c.cmdAck = func() {
++	ack := func() {
+ 		repeat.Store(0)
+ 		timeout.Reset(1)
+ 	}
++	c.cmdAck.Store(&ack)
+ 
+ 	for {
+ 		if _, err := c.Conn.Write(req); err != nil {
+@@ -286,7 +326,7 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+ 			return nil
+ 		}
+ 		if r == 0 {
+-			return fmt.Errorf("%s: can't send command %d", "cs2", cmd)
++			return errNoAck
+ 		}
+ 	}
+ }
+@@ -327,13 +367,17 @@ func (c *Conn) WritePacket(hdr, payload []byte) error {
+ }
+ 
+ func marshalCmd(channel byte, seq uint16, cmd uint32, payload []byte) []byte {
++	return marshalData(channel, seq, append(binary.BigEndian.AppendUint32(nil, cmd), payload...))
++}
++
++func marshalData(channel byte, seq uint16, payload []byte) []byte {
+ 	size := len(payload)
+-	req := make([]byte, 4+4+4+4+size)
++	req := make([]byte, 4+4+4+size)
+ 
+ 	// 1. message header (4 bytes)
+ 	req[0] = magic
+ 	req[1] = msgDrw
+-	binary.BigEndian.PutUint16(req[2:], uint16(4+4+4+size))
++	binary.BigEndian.PutUint16(req[2:], uint16(4+4+size))
+ 
+ 	// 2. drw? header (4 bytes)
+ 	req[4] = magicDrw
+@@ -341,13 +385,10 @@ func marshalCmd(channel byte, seq uint16, cmd uint32, payload []byte) []byte {
+ 	binary.BigEndian.PutUint16(req[6:], seq)
+ 
+ 	// 3. payload size (4 bytes)
+-	binary.BigEndian.PutUint32(req[8:], uint32(4+size))
+-
+-	// 4. payload command (4 bytes)
+-	binary.BigEndian.PutUint32(req[12:], cmd)
++	binary.BigEndian.PutUint32(req[8:], uint32(size))
+ 
+-	// 5. payload
+-	copy(req[16:], payload)
++	// 4. payload
++	copy(req[12:], payload)
+ 
+ 	return req
+ }
+diff --git a/pkg/xiaomi/miss/cs2/conn_test.go b/pkg/xiaomi/miss/cs2/conn_test.go
+index dbb7d31..e838bfe 100644
+--- a/pkg/xiaomi/miss/cs2/conn_test.go
++++ b/pkg/xiaomi/miss/cs2/conn_test.go
+@@ -21,7 +21,7 @@ func newTestConn(t *testing.T, isTCP bool) (*Conn, net.Conn) {
+ 		isTCP: isTCP,
+ 		done:  make(chan struct{}),
+ 		channels: [4]*dataChannel{
+-			newDataChannel(0, 10), nil, newDataChannel(250, 100), nil,
++			newDataChannel(0, 10), newDataChannel(250, 10), newDataChannel(250, 100), nil,
+ 		},
+ 	}
+ 
+diff --git a/pkg/xiaomi/miss/cs2/remote_test.go b/pkg/xiaomi/miss/cs2/remote_test.go
+index 13b7670..0ced7c2 100644
+--- a/pkg/xiaomi/miss/cs2/remote_test.go
++++ b/pkg/xiaomi/miss/cs2/remote_test.go
+@@ -35,8 +35,8 @@ type fakeNet struct {
+ 	seen     []seenPacket
+ 	opened   map[netip.AddrPort]bool // addresses the camera has sent to
+ 	peer     netip.AddrPort          // the app or the relay, once connected
+-	seq      uint16
+-	unacked  map[uint16][]byte
++	seq      [4]uint16
++	unacked  map[uint32][]byte
+ 	commands [][]byte
+ 	closed   int
+ 	marks    uint32
+@@ -51,7 +51,7 @@ type seenPacket struct {
+ func newFakeNet(t *testing.T, port int) *fakeNet {
+ 	t.Helper()
+ 
+-	f := &fakeNet{opened: map[netip.AddrPort]bool{}, unacked: map[uint16][]byte{}, marks: 0x1000}
++	f := &fakeNet{opened: map[netip.AddrPort]bool{}, unacked: map[uint32][]byte{}, marks: 0x1000}
+ 	var err error
+ 	if f.id, err = parseID(testUID); err != nil {
+ 		t.Fatal(err)
+@@ -259,7 +259,7 @@ func (f *fakeNet) serveCamera(conn *net.UDPConn, msg byte, body []byte, from net
+ 	case msgDrwAck:
+ 		if from == f.peer {
+ 			for i := 0; i < int(binary.BigEndian.Uint16(body[2:])); i++ {
+-				delete(f.unacked, binary.BigEndian.Uint16(body[4+2*i:]))
++				delete(f.unacked, uint32(body[1])<<16|uint32(binary.BigEndian.Uint16(body[4+2*i:])))
+ 			}
+ 		}
+ 	case msgDrw:
+@@ -270,9 +270,9 @@ func (f *fakeNet) serveCamera(conn *net.UDPConn, msg byte, body []byte, from net
+ 	}
+ }
+ 
+-// stream sends one media packet of the camera and repeats what was not confirmed,
++// stream sends one packet of media (channel 2) or of a file (1) from the camera and repeats what was not confirmed,
+ // like the real one. Some packets get lost, neighbours change places.
+-func (f *fakeNet) stream(payload []byte) {
++func (f *fakeNet) stream(channel byte, payload []byte) {
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
+ 
+@@ -280,9 +280,10 @@ func (f *fakeNet) stream(payload []byte) {
+ 	data = append(data, payload...)
+ 	for len(data) != 0 {
+ 		n := min(len(data), 1024)
+-		body := []byte{magicDrw, 2, byte(f.seq >> 8), byte(f.seq)}
+-		f.unacked[f.seq] = append(body, data[:n]...)
+-		f.seq++
++		seq := f.seq[channel]
++		body := []byte{magicDrw, channel, byte(seq >> 8), byte(seq)}
++		f.unacked[uint32(channel)<<16|uint32(seq)] = append(body, data[:n]...)
++		f.seq[channel]++
+ 		data = data[n:]
+ 	}
+ 	f.flush()
+@@ -327,11 +328,22 @@ func (f *fakeNet) talk(t *testing.T, c *Conn) {
+ 	}
+ 	f.mu.Unlock()
+ 
++	// a request to the SD card
++	if err := c.WriteData([]byte{6, 0, 0, 0}); err != nil {
++		t.Fatal("file request: ", err)
++	}
++	f.mu.Lock()
++	if len(f.commands) != 2 || !bytes.Equal(f.commands[1], []byte{0, 0, 0, 4, 6, 0, 0, 0}) {
++		t.Errorf("the camera got %x", f.commands)
++	}
++	f.mu.Unlock()
++
+ 	const frames = 60
+ 	go func() {
+ 		for i := range frames {
+ 			payload := bytes.Repeat([]byte{byte(i)}, hdrSize+3000+i)
+-			f.stream(payload)
++			f.stream(2, payload)
++			f.stream(1, bytes.Repeat([]byte{byte(i), 'f'}, 700))
+ 			time.Sleep(time.Millisecond)
+ 		}
+ 		for range 200 { // repeat the lost ones
+@@ -355,6 +367,10 @@ func (f *fakeNet) talk(t *testing.T, c *Conn) {
+ 		if len(hdr) != hdrSize || len(payload) != 3000+i || payload[0] != byte(i) || payload[len(payload)-1] != byte(i) {
+ 			t.Fatalf("frame %d: %d bytes of %d", i, len(payload), payload[0])
+ 		}
++		piece, err := c.ReadData()
++		if err != nil || !bytes.Equal(piece, bytes.Repeat([]byte{byte(i), 'f'}, 700)) {
++			t.Fatalf("file piece %d: %d bytes, %v", i, len(piece), err)
++		}
+ 	}
+ 
+ 	if err := c.Close(); err != nil {
+diff --git a/pkg/xiaomi/miss/fakecam_test.go b/pkg/xiaomi/miss/fakecam_test.go
+index 0d90ab1..1a89354 100644
+--- a/pkg/xiaomi/miss/fakecam_test.go
++++ b/pkg/xiaomi/miss/fakecam_test.go
+@@ -36,6 +36,8 @@ type fakeCamera struct {
+ 
+ 	onlyOne bool // never sends two pictures over one connection
+ 	hangsUp bool // ends the connection when it is asked for two
++
++	card *fakeCard
+ }
+ 
+ var lensTag = [2]uint32{0x000E, 0x014E}
+@@ -157,6 +159,14 @@ func (cam *fakeCamera) serve(conn net.Conn) {
+ 		if msg[1] == 0xF0 { // close
+ 			return
+ 		}
++		if msg[1] == 0xD0 && msg[5] == 1 && cam.card != nil {
++			plain, _ := crypto.Decode(msg[12:], key)
++			cam.card.file(plain, func(piece []byte) {
++				body, _ := crypto.Encode(piece, key)
++				send(1, body)
++			})
++			continue
++		}
+ 		if msg[1] != 0xD0 || msg[5] != 0 {
+ 			continue
+ 		}
+@@ -179,7 +189,14 @@ func (cam *fakeCamera) serve(conn net.Conn) {
+ 		case cmdAuthReq:
+ 			key, _ = crypto.CalcSharedKey(req.Public, hex.EncodeToString(cam.private))
+ 			send(0, append([]byte{0, 0, 1, 1}, `{"result":"success"}`...))
++		case cmdPlaybackReq:
++			if cam.card != nil {
++				cam.card.play(body, key, send, stop)
++			}
+ 		case cmdVideoStart:
++			if cam.card != nil {
++				cam.card.run.Add(1) // ends a recording
++			}
+ 			cam.mu.Lock()
+ 			cam.starts = append(cam.starts, string(body))
+ 			cam.mu.Unlock()
+@@ -226,6 +243,14 @@ func (cam *fakeCamera) video(lens int, quality *atomic.Int32, key []byte, send f
+ 			frame = "\x00\x00\x00\x01\x40\x01vps\x00\x00\x00\x01\x42\x01" + fmt.Sprintf("sps%d", q) +
+ 				"\x00\x00\x00\x01\x44\x01pps\x00\x00\x00\x01\x26\x01" + name + strings.Repeat("x", 3000)
+ 		}
++		if cam.card != nil && cam.card.busy.Load() {
++			select {
++			case <-ticker.C:
++				continue
++			case <-stop:
++				return
++			}
++		}
+ 		payload, _ := crypto.Encode([]byte(frame), key)
+ 		hdr := make([]byte, hdrSize)
+ 		binary.LittleEndian.PutUint32(hdr, uint32(len(payload)))
+@@ -233,6 +258,7 @@ func (cam *fakeCamera) video(lens int, quality *atomic.Int32, key []byte, send f
+ 		binary.LittleEndian.PutUint32(hdr[8:], seq)
+ 		binary.LittleEndian.PutUint32(hdr[12:], lensTag[lens]<<16)
+ 		binary.LittleEndian.PutUint64(hdr[16:], uint64(time.Now().UnixMilli()))
++		binary.LittleEndian.PutUint32(hdr[24:], uint32(time.Now().Unix()))
+ 		send(2, append(hdr, payload...))
+ 
+ 		select {
+diff --git a/pkg/xiaomi/miss/shared_test.go b/pkg/xiaomi/miss/shared_test.go
+index b7b0c5e..5e2dfef 100644
+--- a/pkg/xiaomi/miss/shared_test.go
++++ b/pkg/xiaomi/miss/shared_test.go
+@@ -31,6 +31,7 @@ func (d *dialer) open(channel, quality string) (*Producer, func() map[string]int
+ 
+ func TestMain(m *testing.M) {
+ 	sharedLinger, lensTimeout = 150*time.Millisecond, 700*time.Millisecond
++	answerTimeout = time.Second
+ 	os.Exit(m.Run())
+ }
+ 
+-- 
+2.43.0
+

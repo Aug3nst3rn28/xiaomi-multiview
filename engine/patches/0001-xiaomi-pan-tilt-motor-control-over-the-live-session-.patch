@@ -1,0 +1,488 @@
+From 2f942128aed116e841b31b256ec290e905378eaa Mon Sep 17 00:00:00 2001
+From: Bruno Camarneiro <bruno@camarneiro.com>
+Date: Fri, 25 Dec 2026 12:11:44 +0800
+Subject: [PATCH 1/3] xiaomi: pan/tilt motor control over the live session
+ (go2rtc PR #2531 by Bruno Camarneiro and contributors)
+
+---
+ internal/streams/motor.go        |  82 +++++++++++++++++
+ internal/streams/motor_test.go   | 153 +++++++++++++++++++++++++++++++
+ internal/streams/stream.go       |   1 +
+ internal/xiaomi/xiaomi.go        |  39 ++++++++
+ internal/xiaomi/xiaomi_test.go   |  23 +++++
+ pkg/xiaomi/miss/client.go        |   8 ++
+ pkg/xiaomi/miss/cs2/conn.go      |  23 ++++-
+ pkg/xiaomi/miss/cs2/conn_test.go |   1 +
+ pkg/xiaomi/miss/producer.go      |   6 ++
+ 9 files changed, 335 insertions(+), 1 deletion(-)
+ create mode 100644 internal/streams/motor.go
+ create mode 100644 internal/streams/motor_test.go
+ create mode 100644 internal/xiaomi/xiaomi_test.go
+
+diff --git a/internal/streams/motor.go b/internal/streams/motor.go
+new file mode 100644
+index 0000000..f2eaabd
+--- /dev/null
++++ b/internal/streams/motor.go
+@@ -0,0 +1,82 @@
++package streams
++
++import (
++	"errors"
++	"net/url"
++	"sync"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/probe"
++)
++
++// Motorer is a source that can move its camera one pan/tilt step:
++// 1 - left, 2 - right, 3 - up, 4 - down.
++type Motorer interface {
++	Motor(operation int) error
++}
++
++// MotorHold is how long Motor keeps a stream it started, unless the caller
++// asks for something else.
++const MotorHold = 10 * time.Second
++
++// motorState is the stream's own viewer while Motor keeps the stream running.
++type motorState struct {
++	mu    sync.Mutex
++	cons  *probe.Probe
++	until time.Time
++}
++
++// Motor moves the camera behind the stream one step over the session the stream
++// already has. If nobody is watching, the stream is started the same way a
++// viewer would start it, because some cameras accept only one session. It is
++// then kept for hold after the last step, so the next steps don't wait for the
++// camera to connect again.
++func (s *Stream) Motor(operation int, hold time.Duration) error {
++	// One step at a time: steps that arrive while the camera connects wait
++	// for that session.
++	s.motor.mu.Lock()
++	defer s.motor.mu.Unlock()
++
++	m := s.motorer()
++	if m == nil {
++		cons := probe.Create("motor", url.Values{"video": {""}})
++		if err := s.AddConsumer(cons); err != nil {
++			return err
++		}
++		if m = s.motorer(); m == nil {
++			s.RemoveConsumer(cons)
++			return errors.New("streams: no source with a motor")
++		}
++		s.motor.cons = cons
++	}
++
++	if s.motor.cons != nil {
++		s.motor.until = time.Now().Add(hold)
++		time.AfterFunc(hold, s.motorRelease)
++	}
++
++	return m.Motor(operation)
++}
++
++// motorRelease stops the stream Motor started, unless a later step extended it.
++func (s *Stream) motorRelease() {
++	s.motor.mu.Lock()
++	cons := s.motor.cons
++	if cons == nil || time.Now().Before(s.motor.until) {
++		s.motor.mu.Unlock()
++		return
++	}
++	s.motor.cons = nil
++	s.motor.mu.Unlock()
++
++	s.RemoveConsumer(cons)
++}
++
++func (s *Stream) motorer() Motorer {
++	for _, prod := range s.getProducers() {
++		if m, ok := prod.connection().(Motorer); ok {
++			return m
++		}
++	}
++	return nil
++}
+diff --git a/internal/streams/motor_test.go b/internal/streams/motor_test.go
+new file mode 100644
+index 0000000..32f9b0d
+--- /dev/null
++++ b/internal/streams/motor_test.go
+@@ -0,0 +1,153 @@
++package streams
++
++import (
++	"sync"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/probe"
++)
++
++type motorTestProducer struct {
++	preloadTestProducer
++	steps *atomic.Int32
++}
++
++func (p *motorTestProducer) Motor(int) error {
++	p.steps.Add(1)
++	return nil
++}
++
++func newMotorTestStream(scheme string, connect time.Duration) (s *Stream, dials, steps *atomic.Int32) {
++	dials, steps = new(atomic.Int32), new(atomic.Int32)
++	HandleFunc(scheme, func(string) (core.Producer, error) {
++		dials.Add(1)
++		time.Sleep(connect)
++		p := &motorTestProducer{steps: steps}
++		p.done = make(chan struct{})
++		p.Medias = []*core.Media{{
++			Kind: core.KindVideo, Direction: core.DirectionRecvonly,
++			Codecs: []*core.Codec{{Name: core.CodecH264, ClockRate: 90000}},
++		}}
++		return p, nil
++	})
++	return NewStream(scheme + ":camera"), dials, steps
++}
++
++func TestMotorConcurrent(t *testing.T) {
++	s, dials, steps := newMotorTestStream("motortest-concurrent", 50*time.Millisecond)
++
++	var wg sync.WaitGroup
++	for range 3 {
++		wg.Go(func() {
++			if err := s.Motor(1, MotorHold); err != nil {
++				t.Error(err)
++			}
++		})
++	}
++	wg.Wait()
++
++	if dials.Load() != 1 || steps.Load() != 3 {
++		t.Fatalf("dials=%d steps=%d, want 1 and 3", dials.Load(), steps.Load())
++	}
++	if _, consumers := s.snapshot(); len(consumers) != 1 {
++		t.Fatalf("consumers=%d, want 1", len(consumers))
++	}
++}
++
++func TestMotorStartsIdleStream(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		s, dials, steps := newMotorTestStream("motortest-idle", 2*time.Second)
++
++		for range 3 {
++			if err := s.Motor(1, MotorHold); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if dials.Load() != 1 || steps.Load() != 3 {
++			t.Fatalf("dials=%d steps=%d, want 1 and 3", dials.Load(), steps.Load())
++		}
++
++		time.Sleep(MotorHold + time.Second)
++		synctest.Wait()
++		if s.motorer() != nil {
++			t.Fatal("stream still running after MotorHold")
++		}
++	})
++}
++
++func TestMotorHoldCountsFromLastStep(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		s, dials, _ := newMotorTestStream("motortest-hold", 2*time.Second)
++
++		for range 3 {
++			if err := s.Motor(1, MotorHold); err != nil {
++				t.Fatal(err)
++			}
++			time.Sleep(MotorHold - time.Second)
++			synctest.Wait()
++			if s.motorer() == nil {
++				t.Fatal("stream stopped between steps")
++			}
++		}
++
++		time.Sleep(2 * time.Second)
++		synctest.Wait()
++		if s.motorer() != nil || dials.Load() != 1 {
++			t.Fatalf("stream still running after MotorHold, dials=%d", dials.Load())
++		}
++	})
++}
++
++func TestMotorHoldZero(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		s, _, steps := newMotorTestStream("motortest-zero", 2*time.Second)
++
++		if err := s.Motor(1, 0); err != nil {
++			t.Fatal(err)
++		}
++		synctest.Wait()
++		if s.motorer() != nil || steps.Load() != 1 {
++			t.Fatalf("stream still running after the step, steps=%d", steps.Load())
++		}
++	})
++}
++
++func TestMotorKeepsViewerSession(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		s, dials, _ := newMotorTestStream("motortest-viewer", 2*time.Second)
++
++		if err := s.Motor(1, MotorHold); err != nil {
++			t.Fatal(err)
++		}
++		viewer := probe.Create("viewer", map[string][]string{"video": {""}})
++		if err := s.AddConsumer(viewer); err != nil {
++			t.Fatal(err)
++		}
++
++		// The hold ends, but the viewer is still there.
++		time.Sleep(MotorHold + time.Second)
++		synctest.Wait()
++		if s.motorer() == nil || dials.Load() != 1 {
++			t.Fatalf("viewer lost its session, dials=%d", dials.Load())
++		}
++		s.RemoveConsumer(viewer)
++	})
++}
++
++func TestMotorWithoutMotor(t *testing.T) {
++	resetTestStreams(t)
++
++	synctest.Test(t, func(t *testing.T) {
++		s := newPreloadTestStream("nomotor", nil)
++		if err := s.Motor(1, MotorHold); err == nil {
++			t.Fatal("expected an error")
++		}
++		if s.getProducers()[0].connection() != nil {
++			t.Fatal("stream left running")
++		}
++	})
++}
+diff --git a/internal/streams/stream.go b/internal/streams/stream.go
+index d10226d..68b3419 100644
+--- a/internal/streams/stream.go
++++ b/internal/streams/stream.go
+@@ -14,6 +14,7 @@ type Stream struct {
+ 	consumers []core.Consumer
+ 	mu        sync.Mutex
+ 	pending   atomic.Int32
++	motor     motorState
+ }
+ 
+ func NewStream(source any) *Stream {
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index cd26353..d72350b 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -7,8 +7,10 @@ import (
+ 	"fmt"
+ 	"net/http"
+ 	"net/url"
++	"strconv"
+ 	"strings"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+@@ -48,6 +50,43 @@ func Init() {
+ 	})
+ 
+ 	api.HandleFunc("api/xiaomi", apiXiaomi)
++	api.HandleFunc("api/xiaomi/motor", apiMotor)
++}
++
++// apiMotor: POST /api/xiaomi/motor?src=<stream>&operation=<1 left|2 right|3 up|4 down>
++//
++// If nobody is watching the stream, it is started for the step and kept for
++// 10 seconds after the last one. Add hold=<seconds> to change that: 0 stops it
++// right after the step. A stream that should always be running belongs in the
++// preload section of the config.
++func apiMotor(w http.ResponseWriter, r *http.Request) {
++	if r.Method != "POST" {
++		http.Error(w, "POST only", http.StatusMethodNotAllowed)
++		return
++	}
++	query := r.URL.Query()
++	var op int
++	if _, err := fmt.Sscan(query.Get("operation"), &op); err != nil || op < 1 || op > 4 {
++		http.Error(w, "operation must be 1 (left), 2 (right), 3 (up) or 4 (down)", http.StatusBadRequest)
++		return
++	}
++	hold := streams.MotorHold
++	if s := query.Get("hold"); s != "" {
++		sec, err := strconv.Atoi(s)
++		if err != nil || sec < 0 {
++			http.Error(w, "hold must be a number of seconds", http.StatusBadRequest)
++			return
++		}
++		hold = time.Duration(sec) * time.Second
++	}
++	stream := streams.Get(query.Get("src"))
++	if stream == nil {
++		http.Error(w, "stream not found", http.StatusNotFound)
++		return
++	}
++	if err := stream.Motor(op, hold); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++	}
+ }
+ 
+ var log zerolog.Logger
+diff --git a/internal/xiaomi/xiaomi_test.go b/internal/xiaomi/xiaomi_test.go
+new file mode 100644
+index 0000000..b5fc56f
+--- /dev/null
++++ b/internal/xiaomi/xiaomi_test.go
+@@ -0,0 +1,23 @@
++package xiaomi
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestMotorQuery(t *testing.T) {
++	for query, want := range map[string]int{
++		"src=none&operation=1":         http.StatusNotFound,
++		"src=none&operation=1&hold=30": http.StatusNotFound,
++		"src=none&operation=5":         http.StatusBadRequest,
++		"src=none&operation=1&hold=-1": http.StatusBadRequest,
++		"src=none&operation=1&hold=1m": http.StatusBadRequest,
++	} {
++		w := httptest.NewRecorder()
++		apiMotor(w, httptest.NewRequest("POST", "/api/xiaomi/motor?"+query, nil))
++		if w.Code != want {
++			t.Errorf("%s: status %d, want %d", query, w.Code, want)
++		}
++	}
++}
+diff --git a/pkg/xiaomi/miss/client.go b/pkg/xiaomi/miss/client.go
+index 896a1dc..c4957be 100644
+--- a/pkg/xiaomi/miss/client.go
++++ b/pkg/xiaomi/miss/client.go
+@@ -205,6 +205,14 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
+ 	return c.WriteCommand(data)
+ }
+ 
++// Motor moves a pan/tilt camera one step, the same way the Mi Home app does:
++// operation 1 - left, 2 - right, 3 - up, 4 - down.
++func (c *Client) Motor(operation int) error {
++	data := binary.BigEndian.AppendUint32(nil, cmdMotorReq)
++	data = fmt.Appendf(data, `{"operation":%d}`, operation)
++	return c.WriteCommand(data)
++}
++
+ func (c *Client) StopMedia() error {
+ 	data := binary.BigEndian.AppendUint32(nil, cmdVideoStop)
+ 	if c.subdid != "" {
+diff --git a/pkg/xiaomi/miss/cs2/conn.go b/pkg/xiaomi/miss/cs2/conn.go
+index 9993073..8f08dd3 100644
+--- a/pkg/xiaomi/miss/cs2/conn.go
++++ b/pkg/xiaomi/miss/cs2/conn.go
+@@ -33,6 +33,7 @@ func Dial(host, transport string) (*Conn, error) {
+ 		channels: [4]*dataChannel{
+ 			newDataChannel(0, 10), nil, media, audio,
+ 		},
++		done: make(chan struct{}),
+ 	}
+ 	go c.worker()
+ 	return c, nil
+@@ -52,6 +53,8 @@ type Conn struct {
+ 
+ 	cmdMu  sync.Mutex
+ 	cmdAck func()
++
++	done chan struct{} // closed when the worker exits
+ }
+ 
+ const (
+@@ -119,6 +122,7 @@ func (c *Conn) worker() {
+ 	defer func() {
+ 		c.channels[0].Close()
+ 		c.channels[2].Close()
++		close(c.done)
+ 	}()
+ 
+ 	var keepaliveTS time.Time
+@@ -232,6 +236,15 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+ 	c.cmdMu.Lock()
+ 	defer c.cmdMu.Unlock()
+ 
++	// The worker is the only reader of the socket. Once it has exited no ACK
++	// can arrive, so retrying for 5 seconds only stalls the caller (e.g. Stop()
++	// during a stream reconnect, which delays the new session).
++	select {
++	case <-c.done:
++		return c.closedErr()
++	default:
++	}
++
+ 	req := marshalCmd(0, c.seqCh0, cmd, data)
+ 	c.seqCh0++
+ 
+@@ -255,7 +268,11 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+ 		if _, err := c.Conn.Write(req); err != nil {
+ 			return err
+ 		}
+-		<-timeout.C
++		select {
++		case <-timeout.C:
++		case <-c.done:
++			return c.closedErr()
++		}
+ 		r := repeat.Add(-1)
+ 		if r < 0 {
+ 			return nil
+@@ -266,6 +283,10 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+ 	}
+ }
+ 
++func (c *Conn) closedErr() error {
++	return fmt.Errorf("cs2: connection closed: %w", c.Error())
++}
++
+ const hdrSize = 32
+ 
+ func (c *Conn) ReadPacket() (hdr, payload []byte, err error) {
+diff --git a/pkg/xiaomi/miss/cs2/conn_test.go b/pkg/xiaomi/miss/cs2/conn_test.go
+index 54c20de..dbb7d31 100644
+--- a/pkg/xiaomi/miss/cs2/conn_test.go
++++ b/pkg/xiaomi/miss/cs2/conn_test.go
+@@ -19,6 +19,7 @@ func newTestConn(t *testing.T, isTCP bool) (*Conn, net.Conn) {
+ 	c := &Conn{
+ 		Conn:  workerEnd,
+ 		isTCP: isTCP,
++		done:  make(chan struct{}),
+ 		channels: [4]*dataChannel{
+ 			newDataChannel(0, 10), nil, newDataChannel(250, 100), nil,
+ 		},
+diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
+index a98808d..d8683dd 100644
+--- a/pkg/xiaomi/miss/producer.go
++++ b/pkg/xiaomi/miss/producer.go
+@@ -201,6 +201,12 @@ func (p *Producer) Stop() error {
+ 	return p.Connection.Stop()
+ }
+ 
++// Motor sends a pan/tilt step over this producer's session. The camera allows
++// one session, so motor commands must share it rather than dial a second one.
++func (p *Producer) Motor(operation int) error {
++	return p.client.Motor(operation)
++}
++
+ // TimeToRTP convert time in milliseconds to RTP time
+ func TimeToRTP(timeMS, clockRate uint64) uint32 {
+ 	return uint32(timeMS * clockRate / 1000)
+-- 
+2.43.0
+

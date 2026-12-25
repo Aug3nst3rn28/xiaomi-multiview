@@ -1,0 +1,239 @@
+From 0231737ade672a8ac5d586db477919a2be5177a9 Mon Sep 17 00:00:00 2001
+From: multiview <multiview@localhost>
+Date: Fri, 25 Dec 2026 17:34:38 +0800
+Subject: [PATCH 9/9] multiview: a single program that brings its page along
+
+---
+ internal/multiview/files/.gitignore |   3 +
+ internal/multiview/files/README     |   1 +
+ internal/multiview/multiview.go     | 174 ++++++++++++++++++++++++++++
+ main.go                             |   7 +-
+ 4 files changed, 184 insertions(+), 1 deletion(-)
+ create mode 100644 internal/multiview/files/.gitignore
+ create mode 100644 internal/multiview/files/README
+ create mode 100644 internal/multiview/multiview.go
+
+diff --git a/internal/multiview/files/.gitignore b/internal/multiview/files/.gitignore
+new file mode 100644
+index 0000000..f847620
+--- /dev/null
++++ b/internal/multiview/files/.gitignore
+@@ -0,0 +1,3 @@
++*
++!README
++!.gitignore
+diff --git a/internal/multiview/files/README b/internal/multiview/files/README
+new file mode 100644
+index 0000000..51d2e6d
+--- /dev/null
++++ b/internal/multiview/files/README
+@@ -0,0 +1 @@
++The build script puts the web page and the default settings here.
+diff --git a/internal/multiview/multiview.go b/internal/multiview/multiview.go
+new file mode 100644
+index 0000000..5683b93
+--- /dev/null
++++ b/internal/multiview/multiview.go
+@@ -0,0 +1,174 @@
++// Package multiview turns the engine into an app: started without arguments, it unpacks its
++// page and settings, starts on this computer only, and opens the page.
++package multiview
++
++import (
++	"embed"
++	"encoding/json"
++	"fmt"
++	"io/fs"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"time"
++)
++
++//go:embed all:files
++var files embed.FS
++
++const address = "http://127.0.0.1:1984/"
++
++// Prepare returns false if there is nothing left to start.
++func Prepare() bool {
++	if len(os.Args) > 1 {
++		return true // started by a script that brings its own settings
++	}
++	if _, err := fs.Stat(files, "files/web"); err != nil {
++		return true // a plain engine without the page
++	}
++
++	if engine, ok := running(); ok {
++		if engine == "" {
++			return stop("Another program uses port 1984. Close it and start Multiview again.")
++		}
++		if engine != build() {
++			return stop("Another version of Multiview is still running. Close its black window, then start this one again.")
++		}
++		open()
++		return false
++	}
++
++	dir, err := unpack()
++	if err != nil {
++		return stop("Multiview could not write its files: " + err.Error())
++	}
++	if err = os.Chdir(dir); err != nil {
++		return stop(err.Error())
++	}
++	os.Args = append(os.Args, "-config", "config.yaml", "-config", "config.app.yaml")
++
++	fmt.Println("Multiview is running. Keep this window open while you watch, close it to stop.")
++	fmt.Println("Your settings and login are in " + dir)
++	fmt.Println()
++
++	go func() {
++		for range 60 {
++			time.Sleep(250 * time.Millisecond)
++			if _, ok := running(); ok {
++				open()
++				return
++			}
++		}
++		fmt.Println("The page did not start. The messages above say why.")
++	}()
++	return true
++}
++
++func stop(message string) bool {
++	fmt.Println(message)
++	fmt.Print("Press Enter to close. ")
++	_, _ = fmt.Scanln()
++	return false
++}
++
++// build tells one release from another.
++func build() string {
++	version, _ := files.ReadFile("files/version")
++	return strings.TrimSpace(string(version))
++}
++
++// running asks the port. The answer is the build, "old" for one that does not tell, and
++// nothing for another program.
++func running() (string, bool) {
++	client := &http.Client{Timeout: time.Second}
++	res, err := client.Get(address + "api")
++	if err != nil {
++		return "", false
++	}
++	defer res.Body.Close()
++	var info struct {
++		Version string `json:"version"`
++	}
++	if json.NewDecoder(res.Body).Decode(&info) != nil || !strings.Contains(info.Version, "multiview") {
++		return "", true
++	}
++
++	res, err = client.Get(address + "version")
++	if err != nil {
++		return "old", true
++	}
++	defer res.Body.Close()
++	var text [64]byte
++	n, _ := res.Body.Read(text[:])
++	if res.StatusCode != http.StatusOK {
++		return "old", true
++	}
++	return strings.TrimSpace(string(text[:n])), true
++}
++
++// folder is "data" beside the program if there is a login in it, else the user's own folder.
++func folder() (string, error) {
++	if exe, err := os.Executable(); err == nil {
++		data := filepath.Join(filepath.Dir(exe), "data")
++		if _, err = os.Stat(filepath.Join(data, "config.yaml")); err == nil {
++			return data, nil
++		}
++	}
++	dir, err := os.UserCacheDir() // AppData\Local on Windows
++	return filepath.Join(dir, "Multiview"), err
++}
++
++func unpack() (string, error) {
++	dir, err := folder()
++	if err != nil {
++		return "", err
++	}
++	if err = os.MkdirAll(dir, 0o700); err != nil {
++		return "", err
++	}
++
++	page, _ := fs.Sub(files, "files/web")
++	web := filepath.Join(dir, "web")
++	if err = os.RemoveAll(web); err != nil {
++		return "", err
++	}
++	if err = os.CopyFS(web, page); err != nil {
++		return "", err
++	}
++	write := func(name, target string) error {
++		data, err := files.ReadFile("files/" + name)
++		if err != nil {
++			return err
++		}
++		return os.WriteFile(filepath.Join(dir, target), data, 0o600)
++	}
++	if err = write("version", "web/version"); err != nil {
++		return "", err
++	}
++	if err = write("config.app.yaml", "config.app.yaml"); err != nil {
++		return "", err
++	}
++	// The login lives in this one, so it is written only once.
++	if _, err = os.Stat(filepath.Join(dir, "config.yaml")); os.IsNotExist(err) {
++		err = write("config.default.yaml", "config.yaml")
++	}
++	return dir, err
++}
++
++// open prefers Chrome: it plays H.265 with the graphics card.
++func open() {
++	if runtime.GOOS != "windows" {
++		fmt.Println("Open " + address)
++		return
++	}
++	for _, name := range []string{"ProgramFiles", "ProgramFiles(x86)", "LocalAppData"} {
++		chrome := filepath.Join(os.Getenv(name), "Google", "Chrome", "Application", "chrome.exe")
++		if _, err := os.Stat(chrome); err == nil && exec.Command(chrome, "--app="+address).Start() == nil {
++			return
++		}
++	}
++	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", address).Start()
++}
+diff --git a/main.go b/main.go
+index dc55ec4..b1bb479 100644
+--- a/main.go
++++ b/main.go
+@@ -29,6 +29,7 @@ import (
+ 	"github.com/AlexxIT/go2rtc/internal/mp4"
+ 	"github.com/AlexxIT/go2rtc/internal/mpeg"
+ 	"github.com/AlexxIT/go2rtc/internal/multitrans"
++	"github.com/AlexxIT/go2rtc/internal/multiview"
+ 	"github.com/AlexxIT/go2rtc/internal/nest"
+ 	"github.com/AlexxIT/go2rtc/internal/ngrok"
+ 	"github.com/AlexxIT/go2rtc/internal/onvif"
+@@ -52,7 +53,11 @@ import (
+ 
+ func main() {
+ 	// version will be set later from -buildvcs info, this used only as fallback
+-	app.Version = "1.11.0-multiview.1"
++	app.Version = "1.11.0-multiview.2"
++
++	if !multiview.Prepare() {
++		return
++	}
+ 
+ 	type module struct {
+ 		name string
+-- 
+2.43.0
+

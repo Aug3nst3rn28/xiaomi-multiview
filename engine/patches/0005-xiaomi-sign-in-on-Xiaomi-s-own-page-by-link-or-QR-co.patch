@@ -1,0 +1,453 @@
+From 09a7034e277f32db89a36862beb64bd6fe85cca9 Mon Sep 17 00:00:00 2001
+From: multiview <multiview@localhost>
+Date: Fri, 25 Dec 2026 13:06:47 +0800
+Subject: [PATCH 5/5] xiaomi: sign in on Xiaomi's own page, by link or QR code
+
+Works for accounts that need a check other than a phone or email code. The
+requests follow PiotrMachowski/Xiaomi-cloud-tokens-extractor (MIT).
+---
+ internal/xiaomi/qr.go     |  91 ++++++++++++++++++++++
+ internal/xiaomi/xiaomi.go |  36 ++++++---
+ pkg/xiaomi/qr.go          | 156 ++++++++++++++++++++++++++++++++++++++
+ pkg/xiaomi/qr_test.go     | 101 ++++++++++++++++++++++++
+ 4 files changed, 373 insertions(+), 11 deletions(-)
+ create mode 100644 internal/xiaomi/qr.go
+ create mode 100644 pkg/xiaomi/qr.go
+ create mode 100644 pkg/xiaomi/qr_test.go
+
+diff --git a/internal/xiaomi/qr.go b/internal/xiaomi/qr.go
+new file mode 100644
+index 0000000..1067a37
+--- /dev/null
++++ b/internal/xiaomi/qr.go
+@@ -0,0 +1,91 @@
++package xiaomi
++
++import (
++	"context"
++	"encoding/base64"
++	"errors"
++	"net/http"
++	"sync"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/internal/api"
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi"
++)
++
++// qrAttempt is the sign-in in progress. There is one at a time, a new one ends the old one.
++type qrAttempt struct {
++	id     string
++	cancel context.CancelFunc
++	done   chan struct{}
++	err    error // valid after done
++}
++
++var qrCurrent *qrAttempt
++var qrMu sync.Mutex
++
++// apiAuthQR signs in on Xiaomi's own page:
++//
++//	POST /api/xiaomi  qr=start  → {"id", "image", "url", "seconds"}
++//	POST /api/xiaomi  qr=<id>   → {"state": "waiting" | "done"}, answers within 20 seconds
++func apiAuthQR(w http.ResponseWriter, r *http.Request, qr string) {
++	if qr == "start" {
++		cloud := xiaomi.NewCloud(AppXiaomiHome)
++		login, err := cloud.StartQR()
++		if err != nil {
++			http.Error(w, err.Error(), http.StatusInternalServerError)
++			return
++		}
++		a := startQR(cloud, login)
++		api.ResponseJSON(w, map[string]any{
++			"id": a.id, "url": login.URL, "seconds": int(time.Until(login.Expires).Seconds()),
++			"image": "data:" + http.DetectContentType(login.Image) + ";base64," + base64.StdEncoding.EncodeToString(login.Image),
++		})
++		return
++	}
++
++	qrMu.Lock()
++	a := qrCurrent
++	qrMu.Unlock()
++
++	if a == nil || a.id != qr {
++		http.Error(w, xiaomi.ErrQRExpired.Error(), http.StatusGone)
++		return
++	}
++
++	select {
++	case <-a.done:
++		switch {
++		case errors.Is(a.err, xiaomi.ErrQRExpired), errors.Is(a.err, context.Canceled):
++			http.Error(w, xiaomi.ErrQRExpired.Error(), http.StatusGone)
++		case a.err != nil:
++			http.Error(w, a.err.Error(), http.StatusInternalServerError)
++		default:
++			api.ResponseJSON(w, map[string]any{"state": "done"})
++		}
++	case <-time.After(20 * time.Second):
++		api.ResponseJSON(w, map[string]any{"state": "waiting"})
++	case <-r.Context().Done():
++	}
++}
++
++func startQR(cloud *xiaomi.Cloud, login *xiaomi.QRLogin) *qrAttempt {
++	ctx, cancel := context.WithCancel(context.Background())
++	a := &qrAttempt{id: core.RandString(16, 62), cancel: cancel, done: make(chan struct{})}
++
++	qrMu.Lock()
++	if qrCurrent != nil {
++		qrCurrent.cancel()
++	}
++	qrCurrent = a
++	qrMu.Unlock()
++
++	go func() {
++		defer cancel()
++		if a.err = login.Wait(ctx); a.err == nil {
++			a.err = saveAccount(cloud)
++		}
++		close(a.done)
++	}()
++	return a
++}
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index 2e8be44..9b42ddf 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -347,11 +347,20 @@ func (d *Device) HasCamera() bool {
+ var auth *xiaomi.Cloud
+ 
+ func apiAuth(w http.ResponseWriter, r *http.Request) {
++	if !sameOrigin(r) {
++		http.Error(w, "cross-site request", http.StatusForbidden)
++		return
++	}
+ 	if err := r.ParseForm(); err != nil {
+ 		http.Error(w, err.Error(), http.StatusBadRequest)
+ 		return
+ 	}
+ 
++	if qr := r.Form.Get("qr"); qr != "" {
++		apiAuthQR(w, r, qr)
++		return
++	}
++
+ 	username := r.Form.Get("username")
+ 	password := r.Form.Get("password")
+ 	captcha := r.Form.Get("captcha")
+@@ -373,18 +382,8 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	if err == nil {
+-		userID, token := auth.UserToken()
++		err = saveAccount(auth)
+ 		auth = nil
+-
+-		cloudsMu.Lock()
+-		if tokens == nil {
+-			tokens = map[string]string{userID: token}
+-		} else {
+-			tokens[userID] = token
+-		}
+-		cloudsMu.Unlock()
+-
+-		err = app.PatchConfig([]string{"xiaomi", userID}, token)
+ 	}
+ 
+ 	if err != nil {
+@@ -400,6 +399,21 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
+ 	}
+ }
+ 
++func saveAccount(cloud *xiaomi.Cloud) error {
++	userID, token := cloud.UserToken()
++
++	cloudsMu.Lock()
++	if tokens == nil {
++		tokens = map[string]string{userID: token}
++	} else {
++		tokens[userID] = token
++	}
++	delete(clouds, userID) // it may hold an older token
++	cloudsMu.Unlock()
++
++	return app.PatchConfig([]string{"xiaomi", userID}, token)
++}
++
+ const AppXiaomiHome = "xiaomiio"
+ 
+ func GetBaseURL(region string) string {
+diff --git a/pkg/xiaomi/qr.go b/pkg/xiaomi/qr.go
+new file mode 100644
+index 0000000..17ca07f
+--- /dev/null
++++ b/pkg/xiaomi/qr.go
+@@ -0,0 +1,156 @@
++package xiaomi
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/cookiejar"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// QRLogin is a sign-in that the person finishes on Xiaomi's own page, on a phone
++// (Image) or in a browser (URL). Every check Xiaomi may ask for happens there, and
++// the password never passes through this program.
++//
++// The requests follow PiotrMachowski/Xiaomi-cloud-tokens-extractor (MIT).
++type QRLogin struct {
++	Image   []byte
++	URL     string
++	Expires time.Time
++
++	cloud *Cloud
++	poll  string
++}
++
++var ErrQRExpired = errors.New("xiaomi: the sign-in code has expired")
++
++func (c *Cloud) StartQR() (*QRLogin, error) {
++	c.client.Jar, _ = cookiejar.New(nil)
++
++	query := url.Values{
++		"_qrsize":      {"480"},
++		"_hasLogo":     {"false"},
++		"_locale":      {"en_GB"},
++		"_dc":          {strconv.FormatInt(time.Now().UnixMilli(), 10)},
++		"sid":          {c.sid},
++		"qs":           {url.QueryEscape("?sid=" + c.sid + "&_json=true")},
++		"callback":     {"https://sts.api.io.mi.com/sts"},
++		"serviceParam": {""},
++	}
++	res, err := c.client.Get("https://account.xiaomi.com/longPolling/loginUrl?" + query.Encode())
++	if err != nil {
++		return nil, err
++	}
++
++	var v struct {
++		Image   string `json:"qr"`
++		URL     string `json:"loginUrl"`
++		Poll    string `json:"lp"`
++		Timeout int    `json:"timeout"`
++	}
++	body, err := readLoginResponse(res.Body, &v)
++	if err != nil {
++		return nil, err
++	}
++	if !isXiaomi(v.Image) || !isXiaomi(v.URL) || !isXiaomi(v.Poll) {
++		return nil, fmt.Errorf("xiaomi: %s", body)
++	}
++	if v.Timeout <= 0 || v.Timeout > 600 {
++		v.Timeout = 300
++	}
++
++	q := &QRLogin{
++		URL: v.URL, Expires: time.Now().Add(time.Duration(v.Timeout) * time.Second),
++		cloud: c, poll: v.Poll,
++	}
++
++	if res, err = c.client.Get(v.Image); err != nil {
++		return nil, err
++	}
++	defer res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("xiaomi: qr code: %s", res.Status)
++	}
++	if q.Image, err = io.ReadAll(io.LimitReader(res.Body, 1<<20)); err != nil {
++		return nil, err
++	}
++	return q, nil
++}
++
++// The person opens these addresses, so they must belong to Xiaomi.
++func isXiaomi(s string) bool {
++	u, err := url.Parse(s)
++	return err == nil && u.Scheme == "https" &&
++		(strings.HasSuffix(u.Hostname(), ".xiaomi.com") || strings.HasSuffix(u.Hostname(), ".mi.com"))
++}
++
++// Wait returns when the person has confirmed the sign-in. Then the cloud is ready
++// to use. Xiaomi holds each request open until something happens.
++func (q *QRLogin) Wait(ctx context.Context) error {
++	ctx, cancel := context.WithDeadline(ctx, q.Expires)
++	defer cancel()
++
++	for {
++		location, err := q.ask(ctx)
++		if location != "" {
++			err = q.cloud.finishAuth(location, true)
++			if errors.Is(err, errMissingServiceToken) { // the same as after a code
++				err = q.cloud.LoginWithToken(q.cloud.userID, q.cloud.passToken)
++			}
++			return err
++		}
++		if ctx.Err() != nil {
++			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
++				return ErrQRExpired
++			}
++			return ctx.Err()
++		}
++		// No answer in time is normal. After anything else, do not hurry.
++		var urlErr *url.Error
++		if !errors.As(err, &urlErr) || !urlErr.Timeout() {
++			select {
++			case <-time.After(time.Second):
++			case <-ctx.Done():
++			}
++		}
++	}
++}
++
++func (q *QRLogin) ask(ctx context.Context) (location string, err error) {
++	req, err := http.NewRequestWithContext(ctx, "GET", q.poll, nil)
++	if err != nil {
++		return "", err
++	}
++	res, err := q.cloud.client.Do(req)
++	if err != nil {
++		return "", err
++	}
++
++	var v struct {
++		UserID    any    `json:"userId"`
++		Ssecurity []byte `json:"ssecurity"`
++		PassToken string `json:"passToken"`
++		Location  string `json:"location"`
++	}
++	if _, err = readLoginResponse(res.Body, &v); err != nil {
++		return "", err
++	}
++	if v.PassToken == "" || v.Location == "" {
++		return "", nil
++	}
++
++	switch id := v.UserID.(type) {
++	case float64:
++		q.cloud.userID = strconv.FormatInt(int64(id), 10)
++	case string:
++		q.cloud.userID = id
++	}
++	q.cloud.ssecurity = v.Ssecurity
++	q.cloud.passToken = v.PassToken
++	return v.Location, nil
++}
+diff --git a/pkg/xiaomi/qr_test.go b/pkg/xiaomi/qr_test.go
+new file mode 100644
+index 0000000..ac417ce
+--- /dev/null
++++ b/pkg/xiaomi/qr_test.go
+@@ -0,0 +1,101 @@
++package xiaomi
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++)
++
++// qrServer plays account.xiaomi.com and sts.api.io.mi.com.
++func qrServer(t *testing.T, loginURL string, timeout int, confirmed func(try int) string) *Cloud {
++	c := NewCloud("xiaomiio")
++	tries := 0
++	c.client.Transport = roundTrip(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Host + r.URL.Path {
++		case "account.xiaomi.com/longPolling/loginUrl":
++			if q := r.URL.Query(); q.Get("sid") != "xiaomiio" || q.Get("qs") != "%3Fsid%3Dxiaomiio%26_json%3Dtrue" {
++				t.Errorf("query: %v", q)
++			}
++			http.SetCookie(w, &http.Cookie{Name: "session", Value: "one"})
++			_, _ = fmt.Fprintf(w, `&&&START&&&{"code":0,"qr":"https://account.xiaomi.com/pass/qr/login?x=1",`+
++				`"loginUrl":%q,"lp":"https://c3.lp.account.xiaomi.com/lp/s?k=1","timeout":%d}`, loginURL, timeout)
++		case "account.xiaomi.com/pass/qr/login":
++			_, _ = w.Write([]byte("PNG"))
++		case "c3.lp.account.xiaomi.com/lp/s":
++			tries++
++			_, _ = w.Write([]byte(confirmed(tries)))
++		case "sts.api.io.mi.com/sts":
++			http.SetCookie(w, &http.Cookie{Name: "cUserId", Value: "c42"})
++			http.SetCookie(w, &http.Cookie{Name: "serviceToken", Value: "st"})
++		default:
++			t.Errorf("unexpected request: %s", r.URL)
++		}
++	})
++	return c
++}
++
++type roundTrip http.HandlerFunc
++
++func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) {
++	w := httptest.NewRecorder()
++	f(w, req)
++	res := w.Result()
++	res.Request = req
++	return res, nil
++}
++
++func TestQRLogin(t *testing.T) {
++	c := qrServer(t, "https://account.xiaomi.com/fe/service/login/qrcode?x=1", 300, func(try int) string {
++		if try == 1 { // nothing has happened yet
++			return `&&&START&&&{"code":1,"desc":"waiting"}`
++		}
++		return `&&&START&&&{"code":0,"userId":6512345678,"ssecurity":"c2VjcmV0","passToken":"V1:pt","location":"https://sts.api.io.mi.com/sts?d=1"}`
++	})
++	q, err := c.StartQR()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(q.Image) != "PNG" || q.URL != "https://account.xiaomi.com/fe/service/login/qrcode?x=1" {
++		t.Errorf("%q %s", q.Image, q.URL)
++	}
++	if err = q.Wait(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	if user, token := c.UserToken(); user != "6512345678" || token != "V1:pt" {
++		t.Error(user, token)
++	}
++	if string(c.ssecurity) != "secret" || c.cookies != "userId=6512345678; cUserId=c42; serviceToken=st" {
++		t.Error(string(c.ssecurity), c.cookies)
++	}
++}
++
++func TestQRLoginEnds(t *testing.T) {
++	waiting := func(int) string { return `&&&START&&&{"code":1}` }
++
++	q, err := qrServer(t, "https://account.xiaomi.com/x", 1, waiting).StartQR()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = q.Wait(context.Background()); !errors.Is(err, ErrQRExpired) {
++		t.Error(err)
++	}
++
++	q, _ = qrServer(t, "https://account.xiaomi.com/x", 300, waiting).StartQR()
++	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++	defer cancel()
++	time.AfterFunc(20*time.Millisecond, cancel)
++	if err = q.Wait(ctx); !errors.Is(err, context.Canceled) {
++		t.Error(err)
++	}
++
++	// a sign-in page anywhere else must never be shown
++	for _, s := range []string{"https://account.xiaomi.com.evil.example/x", "http://account.xiaomi.com/x", ""} {
++		if _, err = qrServer(t, s, 300, waiting).StartQR(); err == nil {
++			t.Error("accepted ", s)
++		}
++	}
++}
+-- 
+2.43.0
+

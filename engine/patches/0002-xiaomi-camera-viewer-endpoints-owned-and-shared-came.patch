@@ -1,0 +1,1315 @@
+From b33ef53309c64805ffd8d71fb75ff2cc144ffd8e Mon Sep 17 00:00:00 2001
+From: xcv <dev@local>
+Date: Fri, 25 Dec 2026 12:16:21 +0800
+Subject: [PATCH 2/3] xiaomi: camera viewer endpoints: owned and shared
+ cameras, wake-up, dual-lens probe; C300 Dual global model
+
+---
+ internal/xiaomi/cameras.go      | 427 ++++++++++++++++++++++++++++++++
+ internal/xiaomi/cameras_test.go | 159 ++++++++++++
+ internal/xiaomi/xiaomi.go       |   5 +
+ main.go                         |   2 +-
+ pkg/xiaomi/miss/client.go       |   7 +-
+ pkg/xiaomi/miss/fakecam_test.go | 329 ++++++++++++++++++++++++
+ pkg/xiaomi/miss/lenses.go       | 135 ++++++++++
+ pkg/xiaomi/miss/lenses_test.go  | 142 +++++++++++
+ 8 files changed, 1202 insertions(+), 4 deletions(-)
+ create mode 100644 internal/xiaomi/cameras.go
+ create mode 100644 internal/xiaomi/cameras_test.go
+ create mode 100644 pkg/xiaomi/miss/fakecam_test.go
+ create mode 100644 pkg/xiaomi/miss/lenses.go
+ create mode 100644 pkg/xiaomi/miss/lenses_test.go
+
+diff --git a/internal/xiaomi/cameras.go b/internal/xiaomi/cameras.go
+new file mode 100644
+index 0000000..1c9cb29
+--- /dev/null
++++ b/internal/xiaomi/cameras.go
+@@ -0,0 +1,427 @@
++package xiaomi
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/internal/api"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/miss"
++)
++
++// Extra endpoints for a camera viewer:
++//
++//	GET  /api/xiaomi/cameras?id=<user>&region=<region>
++//	GET  /api/xiaomi/prop?id=&region=&did=&prop=<siid.piid>[&prop=...]
++//	POST /api/xiaomi/prop?id=&region=&did=&prop=<siid.piid>&value=<bool|number>
++//	GET  /api/xiaomi/lenses?id=&region=&did=&model=&ip=[&seconds=6]
++func initCameras() {
++	api.HandleFunc("api/xiaomi/cameras", apiCameras)
++	api.HandleFunc("api/xiaomi/prop", apiProp)
++	api.HandleFunc("api/xiaomi/lenses", apiLenses)
++}
++
++type requestFunc func(apiURL, params string) ([]byte, error)
++
++// Camera is what a viewer needs to know about one device. It leaves out the rest
++// of what the cloud returns on purpose: device token, MAC address, Wi-Fi name.
++type Camera struct {
++	Did    string `json:"did"`
++	Name   string `json:"name"`
++	Model  string `json:"model"`
++	IP     string `json:"ip,omitempty"`
++	Online bool   `json:"online"`
++	Shared bool   `json:"shared"`
++	Home   string `json:"home,omitempty"`
++	Room   string `json:"room,omitempty"`
++}
++
++type cameraList struct {
++	Cameras  []*Camera `json:"cameras"`
++	Warnings []string  `json:"warnings,omitempty"`
++}
++
++type cloudDevice struct {
++	Device
++	Online *bool           `json:"isOnline"`
++	Owner  json.RawMessage `json:"owner"`
++}
++
++// sharedByOwner is true for a single device somebody shared with this account.
++// Own devices have no owner object.
++func (d *cloudDevice) sharedByOwner() bool {
++	var owner struct {
++		UserID any `json:"userid"`
++	}
++	return len(d.Owner) != 0 && json.Unmarshal(d.Owner, &owner) == nil && owner.UserID != nil
++}
++
++// listCameras returns every camera the account can open: its own, cameras shared
++// one by one, and cameras in homes shared with the account. The plain device list
++// does not contain the last group.
++func listCameras(request requestFunc) (*cameraList, error) {
++	own, err := listDevices(request)
++	if err != nil {
++		return nil, err
++	}
++
++	res := &cameraList{Cameras: []*Camera{}}
++	seen := map[string]*Camera{}
++
++	add := func(devices []*cloudDevice, sharedHome bool) {
++		for _, d := range devices {
++			if d == nil || d.Did == "" || seen[d.Did] != nil || !d.HasCamera() {
++				continue
++			}
++			cam := &Camera{
++				Did: d.Did, Name: d.Name, Model: d.Model, IP: d.IP,
++				Online: d.Online == nil || *d.Online,
++				Shared: sharedHome || d.sharedByOwner(),
++			}
++			seen[d.Did] = cam
++			res.Cameras = append(res.Cameras, cam)
++		}
++	}
++
++	add(own, false)
++
++	shared, err := listSharedHomes(request)
++	add(shared, true) // keep what was found before an error
++	if err != nil {
++		res.Warnings = append(res.Warnings, "shared homes: "+err.Error())
++	}
++
++	if err = addRooms(request, seen); err != nil {
++		res.Warnings = append(res.Warnings, "rooms: "+err.Error())
++	}
++
++	return res, nil
++}
++
++func listDevices(request requestFunc) ([]*cloudDevice, error) {
++	var devices []*cloudDevice
++
++	params := "{}"
++	for range 50 { // a page is up to 200 devices
++		data, err := request("/v2/home/device_list_page", params)
++		if err != nil {
++			return nil, err
++		}
++
++		var page struct {
++			List    []*cloudDevice `json:"list"`
++			HasMore bool           `json:"has_more"`
++			Next    string         `json:"next_start_did"`
++		}
++		if err = json.Unmarshal(data, &page); err != nil {
++			return nil, err
++		}
++
++		devices = append(devices, page.List...)
++
++		if !page.HasMore || page.Next == "" {
++			break
++		}
++		params = fmt.Sprintf(`{"limit":200,"start_did":%q}`, page.Next)
++	}
++
++	return devices, nil
++}
++
++// listSharedHomes follows the approach of lubos-hnanicek/xiaomi-camera-viewer (MIT).
++func listSharedHomes(request requestFunc) ([]*cloudDevice, error) {
++	data, err := request("/v2/user/get_device_cnt", `{"fetch_own":false,"fetch_share":true}`)
++	if err != nil {
++		return nil, err
++	}
++
++	var homes struct {
++		Share struct {
++			Family []struct {
++				ID    json.Number `json:"home_id"`
++				Owner json.Number `json:"home_owner"`
++			} `json:"share_family"`
++		} `json:"share"`
++	}
++	if err = json.Unmarshal(data, &homes); err != nil {
++		return nil, err
++	}
++
++	var devices []*cloudDevice
++	var errs []error
++
++	for _, home := range homes.Share.Family {
++		if home.ID == "" || home.Owner == "" {
++			continue
++		}
++
++		params := fmt.Sprintf(
++			`{"home_owner":%s,"home_id":%s,"limit":200,"get_split_device":true,"support_smart_home":true}`,
++			home.Owner, home.ID,
++		)
++
++		data, err = request("/v2/home/home_device_list", params)
++		if err != nil {
++			errs = append(errs, err) // one broken home should not hide the others
++			continue
++		}
++
++		var v struct {
++			List []*cloudDevice `json:"device_info"`
++		}
++		if err = json.Unmarshal(data, &v); err != nil {
++			errs = append(errs, err)
++			continue
++		}
++		devices = append(devices, v.List...)
++	}
++
++	return devices, errors.Join(errs...)
++}
++
++func addRooms(request requestFunc, cameras map[string]*Camera) error {
++	if len(cameras) == 0 {
++		return nil
++	}
++
++	data, err := request(
++		"/v2/homeroom/gethome",
++		`{"fg":true,"fetch_share":true,"fetch_share_dev":true,"limit":300,"app_ver":7}`,
++	)
++	if err != nil {
++		return err
++	}
++
++	type homeInfo struct {
++		Name  string   `json:"name"`
++		Dids  []string `json:"dids"`
++		Rooms []struct {
++			Name string   `json:"name"`
++			Dids []string `json:"dids"`
++		} `json:"roomlist"`
++	}
++	var v struct {
++		Homes  []homeInfo `json:"homelist"`
++		Shared []homeInfo `json:"share_home_list"`
++	}
++	if err = json.Unmarshal(data, &v); err != nil {
++		return err
++	}
++
++	for _, home := range append(v.Homes, v.Shared...) {
++		for _, did := range home.Dids { // devices without a room
++			if cam := cameras[did]; cam != nil {
++				cam.Home = home.Name
++			}
++		}
++		for _, room := range home.Rooms {
++			for _, did := range room.Dids {
++				if cam := cameras[did]; cam != nil {
++					cam.Home, cam.Room = home.Name, room.Name
++				}
++			}
++		}
++	}
++
++	return nil
++}
++
++func apiCameras(w http.ResponseWriter, r *http.Request) {
++	query := r.URL.Query()
++	list, err := listCameras(userRequest(query))
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
++	api.ResponseJSON(w, list)
++}
++
++func userRequest(query url.Values) requestFunc {
++	return func(apiURL, params string) ([]byte, error) {
++		return cloudRequest(query.Get("id"), query.Get("region"), apiURL, params)
++	}
++}
++
++// sameOrigin rejects a request that another website made through the browser.
++// Moving or waking a camera must not be possible from a random web page.
++func sameOrigin(r *http.Request) bool {
++	switch r.Header.Get("Sec-Fetch-Site") {
++	case "", "same-origin", "none":
++	default:
++		return false
++	}
++	if origin := r.Header.Get("Origin"); origin != "" {
++		u, err := url.Parse(origin)
++		return err == nil && u.Host == r.Host
++	}
++	return true
++}
++
++func apiProp(w http.ResponseWriter, r *http.Request) {
++	query := r.URL.Query()
++
++	var err error
++	var res map[string]any
++
++	switch r.Method {
++	case "GET":
++		res, err = getProps(userRequest(query), query.Get("did"), query["prop"])
++	case "POST":
++		if !sameOrigin(r) {
++			http.Error(w, "cross-site request", http.StatusForbidden)
++			return
++		}
++		res, err = setProp(userRequest(query), query.Get("did"), query.Get("prop"), query.Get("value"))
++	default:
++		http.Error(w, "GET or POST only", http.StatusMethodNotAllowed)
++		return
++	}
++
++	var bad badRequest
++	switch {
++	case errors.As(err, &bad):
++		http.Error(w, err.Error(), http.StatusBadRequest)
++	case err != nil:
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++	default:
++		api.ResponseJSON(w, res)
++	}
++}
++
++type badRequest string
++
++func (e badRequest) Error() string { return string(e) }
++
++type miotProp struct {
++	Did   string `json:"did"`
++	Siid  int    `json:"siid"`
++	Piid  int    `json:"piid"`
++	Value any    `json:"value,omitempty"`
++	Code  int    `json:"code,omitempty"`
++}
++
++func parseProp(did, prop string) (miotProp, error) {
++	s, p, _ := strings.Cut(prop, ".")
++	siid, err1 := strconv.Atoi(s)
++	piid, err2 := strconv.Atoi(p)
++	if did == "" || err1 != nil || err2 != nil || siid < 1 || piid < 1 {
++		return miotProp{}, badRequest("did and prop=<siid.piid> are required")
++	}
++	return miotProp{Did: did, Siid: siid, Piid: piid}, nil
++}
++
++func getProps(request requestFunc, did string, names []string) (map[string]any, error) {
++	if len(names) == 0 {
++		return nil, badRequest("did and prop=<siid.piid> are required")
++	}
++
++	var props []miotProp
++	for _, name := range names {
++		prop, err := parseProp(did, name)
++		if err != nil {
++			return nil, err
++		}
++		props = append(props, prop)
++	}
++
++	return miotRequest(request, "/miotspec/prop/get", props)
++}
++
++func setProp(request requestFunc, did, name, value string) (map[string]any, error) {
++	prop, err := parseProp(did, name)
++	if err != nil {
++		return nil, err
++	}
++
++	if err = json.Unmarshal([]byte(value), &prop.Value); err != nil {
++		return nil, badRequest("value must be true, false or a number")
++	}
++	switch prop.Value.(type) {
++	case bool, float64:
++	default:
++		return nil, badRequest("value must be true, false or a number")
++	}
++
++	res, err := miotRequest(request, "/miotspec/prop/set", []miotProp{prop})
++	if err != nil {
++		return nil, err
++	}
++	res[name] = prop.Value // the reply to a write has no value
++	return res, nil
++}
++
++// miotRequest returns values by "siid.piid" and skips the properties that the
++// camera refused, unless it refused all of them.
++func miotRequest(request requestFunc, apiURL string, props []miotProp) (map[string]any, error) {
++	params, err := json.Marshal(map[string]any{"params": props})
++	if err != nil {
++		return nil, err
++	}
++
++	data, err := request(apiURL, string(params))
++	if err != nil {
++		return nil, err
++	}
++
++	var items []miotProp
++	if err = json.Unmarshal(data, &items); err != nil {
++		return nil, err
++	}
++
++	res := map[string]any{}
++	code := 0
++	for _, item := range items {
++		// 1 means "accepted, the device will apply it"
++		if item.Code != 0 && item.Code != 1 {
++			code = item.Code
++			continue
++		}
++		res[fmt.Sprintf("%d.%d", item.Siid, item.Piid)] = item.Value
++	}
++	if len(res) == 0 {
++		return nil, fmt.Errorf("xiaomi: camera refused the property, code %d", code)
++	}
++	return res, nil
++}
++
++// apiLenses opens one session, asks for both pictures at once and reports how the
++// packets of the two lenses differ. A viewer that shows both lenses needs this to
++// use one of the camera's few viewer slots instead of two.
++func apiLenses(w http.ResponseWriter, r *http.Request) {
++	query := r.URL.Query()
++
++	seconds := 6
++	if s, err := strconv.Atoi(query.Get("seconds")); err == nil && s >= 1 && s <= 30 {
++		seconds = s
++	}
++
++	if query.Get("ip") == "" || query.Get("did") == "" {
++		http.Error(w, "id, region, did, model and ip are required", http.StatusBadRequest)
++		return
++	}
++
++	rawURL, err := getMissURL(&url.URL{
++		Scheme: "xiaomi",
++		User:   url.UserPassword(query.Get("id"), query.Get("region")),
++		Host:   query.Get("ip"),
++		RawQuery: url.Values{
++			"did": {query.Get("did")}, "model": {query.Get("model")},
++		}.Encode(),
++	})
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
++
++	res, err := miss.ProbeLenses(rawURL, time.Duration(seconds)*time.Second)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
++	api.ResponseJSON(w, res)
++}
+diff --git a/internal/xiaomi/cameras_test.go b/internal/xiaomi/cameras_test.go
+new file mode 100644
+index 0000000..3365416
+--- /dev/null
++++ b/internal/xiaomi/cameras_test.go
+@@ -0,0 +1,159 @@
++package xiaomi
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++type fakeCloud map[string]string // apiURL or "apiURL params" => reply
++
++func (f fakeCloud) request(apiURL, params string) ([]byte, error) {
++	if !json.Valid([]byte(params)) {
++		return nil, errors.New("invalid params: " + params)
++	}
++	if s, ok := f[apiURL+" "+params]; ok {
++		return []byte(s), nil
++	}
++	if s, ok := f[apiURL]; ok {
++		return []byte(s), nil
++	}
++	return nil, errors.New("404 " + apiURL)
++}
++
++const (
++	ownPage = `{"list":[
++		{"did":"1","name":"Living","model":"chuangmi.camera.039a04","localip":"192.168.1.10","mac":"AA","token":"secret","isOnline":true,"owner":null},
++		{"did":"2","name":"Porch","model":"chuangmi.camera.072ae2","localip":"192.168.1.11","isOnline":false},
++		{"did":"9","name":"Lamp","model":"yeelink.light.color1","isOnline":true}
++	],"has_more":true,"next_start_did":"9"}`
++	ownPage2 = `{"list":[
++		{"did":"3","name":"Door","model":"madv.cateye.miowlv2","owner":{"userid":777,"nickname":"Dad"}}
++	],"has_more":false}`
++	sharedHomes = `{"share":{"share_family":[{"home_id":55,"home_owner":"777"},{"home_id":56,"home_owner":778}]}}`
++	sharedHome  = `{"device_info":[
++		{"did":"4","name":"Shop","model":"isa.camera.500dh","localip":"192.168.1.12","isOnline":true},
++		{"did":"1","name":"duplicate","model":"chuangmi.camera.039a04"}
++	]}`
++	rooms = `{"homelist":[{"name":"Home","dids":["2"],"roomlist":[{"name":"Living room","dids":["1","9"]}]}],
++		"share_home_list":[{"name":"Dad","roomlist":[{"name":"Shop","dids":["4"]}]}]}`
++	home55 = `/v2/home/home_device_list {"home_owner":777,"home_id":55,"limit":200,"get_split_device":true,"support_smart_home":true}`
++)
++
++func TestListCameras(t *testing.T) {
++	cloud := fakeCloud{
++		"/v2/home/device_list_page {}":                            ownPage,
++		`/v2/home/device_list_page {"limit":200,"start_did":"9"}`: ownPage2,
++		"/v2/user/get_device_cnt":                                 sharedHomes,
++		home55:                                                    sharedHome,
++		"/v2/homeroom/gethome":                                    rooms,
++	}
++
++	list, err := listCameras(cloud.request)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	want := []Camera{
++		{Did: "1", Name: "Living", Model: "chuangmi.camera.039a04", IP: "192.168.1.10", Online: true, Home: "Home", Room: "Living room"},
++		{Did: "2", Name: "Porch", Model: "chuangmi.camera.072ae2", IP: "192.168.1.11", Home: "Home"},
++		{Did: "3", Name: "Door", Model: "madv.cateye.miowlv2", Online: true, Shared: true},
++		{Did: "4", Name: "Shop", Model: "isa.camera.500dh", IP: "192.168.1.12", Online: true, Shared: true, Home: "Dad", Room: "Shop"},
++	}
++	if len(list.Cameras) != len(want) {
++		t.Fatalf("%d cameras, want %d", len(list.Cameras), len(want))
++	}
++	for i := range want {
++		if *list.Cameras[i] != want[i] {
++			t.Errorf("camera %d:\n got %+v\nwant %+v", i, *list.Cameras[i], want[i])
++		}
++	}
++
++	// home 56 fails, the rest of the list survives and the user is told
++	if len(list.Warnings) != 1 || !strings.HasPrefix(list.Warnings[0], "shared homes: 404") {
++		t.Errorf("warnings: %q", list.Warnings)
++	}
++
++	b, _ := json.Marshal(list)
++	for _, s := range []string{"secret", "AA", "token", "mac"} {
++		if strings.Contains(string(b), s) {
++			t.Errorf("%q leaked: %s", s, b)
++		}
++	}
++}
++
++func TestListCamerasOwnOnly(t *testing.T) {
++	list, err := listCameras(fakeCloud{"/v2/home/device_list_page": ownPage2}.request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(list.Cameras) != 1 || len(list.Warnings) != 2 {
++		t.Errorf("cameras=%d warnings=%q", len(list.Cameras), list.Warnings)
++	}
++
++	if _, err = listCameras(fakeCloud{}.request); err == nil {
++		t.Error("a failed device list must be an error, not an empty account")
++	}
++}
++
++func TestProps(t *testing.T) {
++	cloud := fakeCloud{
++		`/miotspec/prop/get {"params":[{"did":"2","siid":2,"piid":1},{"did":"2","siid":23,"piid":1}]}`: `[{"did":"2","siid":2,"piid":1,"value":false,"code":0},{"did":"2","siid":23,"piid":1,"code":-704040003}]`,
++		`/miotspec/prop/set {"params":[{"did":"2","siid":2,"piid":1,"value":true}]}`:                   `[{"did":"2","siid":2,"piid":1,"code":1}]`,
++		`/miotspec/prop/set {"params":[{"did":"2","siid":2,"piid":1,"value":false}]}`:                  `[{"did":"2","siid":2,"piid":1,"code":-704030013}]`,
++	}
++
++	res, err := getProps(cloud.request, "2", []string{"2.1", "23.1"})
++	if err != nil || !reflect.DeepEqual(res, map[string]any{"2.1": false}) {
++		t.Errorf("get: %v %v", res, err)
++	}
++
++	res, err = setProp(cloud.request, "2", "2.1", "true")
++	if err != nil || !reflect.DeepEqual(res, map[string]any{"2.1": true}) {
++		t.Errorf("set: %v %v", res, err)
++	}
++
++	if _, err = setProp(cloud.request, "2", "2.1", "false"); err == nil {
++		t.Error("a refused write must be an error")
++	}
++
++	for _, args := range [][3]string{{"", "2.1", "true"}, {"2", "2", "true"}, {"2", "2.1", `"on"`}, {"2", "2.1", "{}"}, {"2", "2.1", ""}} {
++		_, err = setProp(cloud.request, args[0], args[1], args[2])
++		var bad badRequest
++		if !errors.As(err, &bad) {
++			t.Errorf("%q: %v, want bad request", args, err)
++		}
++	}
++}
++
++func TestSameOrigin(t *testing.T) {
++	for _, test := range []struct {
++		site, origin string
++		want         int
++	}{
++		{"", "", http.StatusBadRequest}, // curl and scripts, stopped later by the missing params
++		{"same-origin", "http://127.0.0.1:1984", http.StatusBadRequest},
++		{"cross-site", "https://evil.example", http.StatusForbidden},
++		{"same-site", "http://127.0.0.1:8080", http.StatusForbidden},
++		{"", "https://evil.example", http.StatusForbidden},
++	} {
++		for path, handler := range map[string]http.HandlerFunc{"/api/xiaomi/prop": apiProp, "/api/xiaomi/motor": apiMotor} {
++			r := httptest.NewRequest("POST", "http://127.0.0.1:1984"+path, nil)
++			if test.site != "" {
++				r.Header.Set("Sec-Fetch-Site", test.site)
++			}
++			if test.origin != "" {
++				r.Header.Set("Origin", test.origin)
++			}
++			w := httptest.NewRecorder()
++			handler(w, r)
++			if w.Code != test.want {
++				t.Errorf("%s site=%q origin=%q: status %d, want %d", path, test.site, test.origin, w.Code, test.want)
++			}
++		}
++	}
++}
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index d72350b..796d549 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -51,6 +51,7 @@ func Init() {
+ 
+ 	api.HandleFunc("api/xiaomi", apiXiaomi)
+ 	api.HandleFunc("api/xiaomi/motor", apiMotor)
++	initCameras()
+ }
+ 
+ // apiMotor: POST /api/xiaomi/motor?src=<stream>&operation=<1 left|2 right|3 up|4 down>
+@@ -64,6 +65,10 @@ func apiMotor(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+ 		return
+ 	}
++	if !sameOrigin(r) {
++		http.Error(w, "cross-site request", http.StatusForbidden)
++		return
++	}
+ 	query := r.URL.Query()
+ 	var op int
+ 	if _, err := fmt.Sscan(query.Get("operation"), &op); err != nil || op < 1 || op > 4 {
+diff --git a/main.go b/main.go
+index 3d8dd2b..dc55ec4 100644
+--- a/main.go
++++ b/main.go
+@@ -52,7 +52,7 @@ import (
+ 
+ func main() {
+ 	// version will be set later from -buildvcs info, this used only as fallback
+-	app.Version = "1.11.0"
++	app.Version = "1.11.0-multiview.1"
+ 
+ 	type module struct {
+ 		name string
+diff --git a/pkg/xiaomi/miss/client.go b/pkg/xiaomi/miss/client.go
+index c4957be..d52a27c 100644
+--- a/pkg/xiaomi/miss/client.go
++++ b/pkg/xiaomi/miss/client.go
+@@ -139,7 +139,8 @@ const (
+ 	ModelDafang  = "isa.camera.df3"
+ 	ModelLoockV2 = "loock.cateye.v02"
+ 	ModelC200    = "chuangmi.camera.046c04"
+-	ModelC300    = "chuangmi.camera.72ac1"
++	ModelC300    = "chuangmi.camera.72ac1"  // C300 Dual, China
++	ModelC300EU  = "chuangmi.camera.072ae2" // C300 Dual, global version of 72ac1
+ 	ModelC300v2  = "xiaomi.camera.c01a01"
+ 	// ModelYunluP50 is a smart door with a peephole camera.
+ 	// It reports media timestamps in microseconds instead of milliseconds.
+@@ -184,7 +185,7 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
+ 		// Some models have low quality in quality 2.
+ 		// Different models require different default quality settings.
+ 		switch c.model {
+-		case ModelC200, ModelC300, ModelC300v2:
++		case ModelC200, ModelC300, ModelC300EU, ModelC300v2:
+ 			quality = "3"
+ 		default:
+ 			quality = "2"
+@@ -236,7 +237,7 @@ func (c *Client) SpeakerCodec() uint32 {
+ 	switch c.model {
+ 	case ModelDafang, ModelXiaofang, "isa.camera.hlc6":
+ 		return codecPCM
+-	case "chuangmi.camera.72ac1":
++	case ModelC300, ModelC300EU:
+ 		return codecOPUS
+ 	}
+ 	return 0
+diff --git a/pkg/xiaomi/miss/fakecam_test.go b/pkg/xiaomi/miss/fakecam_test.go
+new file mode 100644
+index 0000000..a8a6614
+--- /dev/null
++++ b/pkg/xiaomi/miss/fakecam_test.go
+@@ -0,0 +1,329 @@
++package miss
++
++import (
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/url"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
++	"github.com/pion/rtp"
++)
++
++// fakeCamera speaks enough CS2/TCP and MISS to stand in for a dual-lens camera:
++// LAN search, login, start and stop video for one or both lenses, motor steps.
++// Each lens sends H265 whose payload names the lens, so a mix-up is visible.
++type fakeCamera struct {
++	public, private []byte
++	tcp             net.Listener
++	udp             *net.UDPConn
++
++	mu       sync.Mutex
++	sessions int
++	most     int // most sessions open at once
++	motor    []int
++}
++
++var lensTag = [2]uint32{0x000E, 0x014E}
++
++func newFakeCamera(t *testing.T) *fakeCamera {
++	t.Helper()
++
++	cam := &fakeCamera{}
++	var err error
++	if cam.public, cam.private, err = crypto.GenerateKey(); err != nil {
++		t.Fatal(err)
++	}
++
++	// UDP and TCP share the port number, the client dials TCP where UDP answered.
++	if cam.tcp, err = net.Listen("tcp4", "127.0.0.1:0"); err != nil {
++		t.Fatal(err)
++	}
++	port := cam.tcp.Addr().(*net.TCPAddr).Port
++	if cam.udp, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}); err != nil {
++		t.Skip("port is busy: ", err)
++	}
++	t.Cleanup(func() { _ = cam.tcp.Close(); _ = cam.udp.Close() })
++
++	go func() {
++		buf := make([]byte, 1500)
++		for {
++			n, addr, err := cam.udp.ReadFromUDP(buf)
++			if err != nil {
++				return
++			}
++			res := make([]byte, 24)
++			copy(res, []byte{0xF1, 0x41, 0, 20}) // punch packet
++			if n >= 2 && buf[1] == 0x41 {
++				res[1] = 0x43 // ready, over TCP
++			}
++			_, _ = cam.udp.WriteToUDP(res, addr)
++		}
++	}()
++	go func() {
++		for {
++			conn, err := cam.tcp.Accept()
++			if err != nil {
++				return
++			}
++			go cam.serve(conn)
++		}
++	}()
++	return cam
++}
++
++func (cam *fakeCamera) url(t *testing.T, channel string) string {
++	t.Helper()
++	public, private, err := crypto.GenerateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	query := url.Values{
++		"model": {ModelC300EU}, "vendor": {"cs2"}, "sign": {"ok"}, "audio": {"0"},
++		"device_public": {hex.EncodeToString(cam.public)},
++		"client_public": {hex.EncodeToString(public)}, "client_private": {hex.EncodeToString(private)},
++	}
++	if channel != "" {
++		query.Set("channel", channel)
++	}
++	return "xiaomi://" + cam.tcp.Addr().String() + "?" + query.Encode()
++}
++
++func (cam *fakeCamera) serve(conn net.Conn) {
++	defer conn.Close()
++
++	cam.mu.Lock()
++	cam.sessions++
++	cam.most = max(cam.most, cam.sessions)
++	cam.mu.Unlock()
++
++	var wmu sync.Mutex
++	send := func(channel byte, body []byte) {
++		wmu.Lock()
++		defer wmu.Unlock()
++		for data := binary.BigEndian.AppendUint32(nil, uint32(len(body))); len(data)+len(body) > 0; {
++			data = append(data, body...)
++			body = nil
++			chunk := data[:min(len(data), 1000)]
++			data = data[len(chunk):]
++			msg := []byte{0xF1, 0xD0, 0, 0, 0xD1, channel, 0, 0}
++			binary.BigEndian.PutUint16(msg[2:], uint16(len(chunk)+4))
++			msg = append(msg, chunk...)
++			frame := make([]byte, 8, 8+len(msg))
++			binary.BigEndian.PutUint16(frame, uint16(len(msg)))
++			frame[2] = 0x68
++			_, _ = conn.Write(append(frame, msg...))
++		}
++	}
++
++	var key []byte
++	stop := make(chan struct{})
++	var once sync.Once
++	end := func() {
++		once.Do(func() {
++			close(stop)
++			cam.mu.Lock()
++			cam.sessions--
++			cam.mu.Unlock()
++		})
++	}
++	defer end()
++
++	head := make([]byte, 8)
++	for {
++		if _, err := io.ReadFull(conn, head); err != nil {
++			return
++		}
++		msg := make([]byte, binary.BigEndian.Uint16(head))
++		if _, err := io.ReadFull(conn, msg); err != nil {
++			return
++		}
++		if msg[1] == 0xF0 { // close
++			return
++		}
++		if msg[1] != 0xD0 || msg[5] != 0 {
++			continue
++		}
++
++		cmd, body := binary.BigEndian.Uint32(msg[12:]), msg[16:]
++		if cmd == cmdEncoded {
++			plain, _ := crypto.Decode(body, key)
++			cmd, body = binary.BigEndian.Uint32(plain), plain[4:]
++		}
++
++		var req struct {
++			Public    string `json:"public_key"`
++			Quality   *int   `json:"videoquality"`
++			Quality2  *int   `json:"videoquality2"`
++			Operation int    `json:"operation"`
++		}
++		_ = json.Unmarshal(body, &req)
++
++		switch cmd {
++		case cmdAuthReq:
++			key, _ = crypto.CalcSharedKey(req.Public, hex.EncodeToString(cam.private))
++			send(0, append([]byte{0, 0, 1, 1}, `{"result":"success"}`...))
++		case cmdVideoStart:
++			for lens, q := range []*int{req.Quality, req.Quality2} {
++				if q != nil && *q >= 0 {
++					go cam.video(lens, key, send, stop)
++				}
++			}
++		case cmdVideoStop:
++			end()
++		case cmdMotorReq:
++			cam.mu.Lock()
++			cam.motor = append(cam.motor, req.Operation)
++			cam.mu.Unlock()
++			// a real camera answers several times per step and nobody has to read it
++			for range 3 {
++				reply, _ := crypto.Encode(append([]byte{0, 0, 1, 0x13}, `{"ret":0,"angle":50,"elevation":50}`...), key)
++				send(0, append([]byte{0, 0, 0x10, 1}, reply...))
++			}
++		}
++	}
++}
++
++func (cam *fakeCamera) video(lens int, key []byte, send func(byte, []byte), stop chan struct{}) {
++	ticker := time.NewTicker(5 * time.Millisecond)
++	defer ticker.Stop()
++
++	for seq := uint32(0); ; seq++ {
++		name := fmt.Sprintf("lens%d", lens+1)
++		frame := "\x00\x00\x00\x01\x02\x01" + name
++		if seq%25 == 0 { // VPS, SPS, PPS, IDR
++			frame = "\x00\x00\x00\x01\x40\x01vps\x00\x00\x00\x01\x42\x01sps\x00\x00\x00\x01\x44\x01pps\x00\x00\x00\x01\x26\x01" +
++				name + strings.Repeat("x", 3000)
++		}
++		payload, _ := crypto.Encode([]byte(frame), key)
++		hdr := make([]byte, hdrSize)
++		binary.LittleEndian.PutUint32(hdr, uint32(len(payload)))
++		binary.LittleEndian.PutUint32(hdr[4:], codecH265)
++		binary.LittleEndian.PutUint32(hdr[8:], seq)
++		binary.LittleEndian.PutUint32(hdr[12:], lensTag[lens]<<16)
++		binary.LittleEndian.PutUint64(hdr[16:], uint64(time.Now().UnixMilli()))
++		send(2, append(hdr, payload...))
++
++		select {
++		case <-ticker.C:
++		case <-stop:
++			return
++		}
++	}
++}
++
++func (cam *fakeCamera) state() (sessions, most int, motor []int) {
++	cam.mu.Lock()
++	defer cam.mu.Unlock()
++	return cam.sessions, cam.most, append([]int(nil), cam.motor...)
++}
++
++func (cam *fakeCamera) waitIdle(t *testing.T) {
++	t.Helper()
++	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
++		if n, _, _ := cam.state(); n == 0 {
++			return
++		}
++	}
++	t.Error("the camera still has a session, so a viewer slot stays busy")
++}
++
++// play starts a producer and collects the lens names seen in its frames.
++func play(t *testing.T, rawURL string) (*Producer, func() map[string]int) {
++	t.Helper()
++	prod, err := Dial(rawURL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := prod.(*Producer)
++	track, err := p.GetTrack(p.Medias[0], p.Medias[0].Codecs[0])
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	var mu sync.Mutex
++	seen := map[string]int{}
++	sender := core.NewSender(p.Medias[0], track.Codec)
++	sender.Handler = func(pkt *rtp.Packet) {
++		for _, name := range []string{"lens1", "lens2"} {
++			if strings.Contains(string(pkt.Payload), name) {
++				mu.Lock()
++				seen[name]++
++				mu.Unlock()
++			}
++		}
++	}
++	sender.HandleRTP(track)
++	go func() { _ = p.Start() }()
++
++	return p, func() map[string]int {
++		mu.Lock()
++		defer mu.Unlock()
++		return map[string]int{"lens1": seen["lens1"], "lens2": seen["lens2"]}
++	}
++}
++
++func TestBothLensesAtOnce(t *testing.T) {
++	cam := newFakeCamera(t)
++
++	p1, seen1 := play(t, cam.url(t, ""))
++	p2, seen2 := play(t, cam.url(t, "2"))
++
++	// PTZ goes over the session that is already streaming. The replies are never
++	// read, so many steps also check that they do not break the video.
++	for i := range 20 {
++		if err := p1.Motor(i%4 + 1); err != nil {
++			t.Fatal(err)
++		}
++	}
++	time.Sleep(400 * time.Millisecond)
++
++	if s := seen1(); s["lens1"] < 20 || s["lens2"] != 0 {
++		t.Errorf("first tile: %v", s)
++	}
++	if s := seen2(); s["lens2"] < 20 || s["lens1"] != 0 {
++		t.Errorf("second tile: %v", s)
++	}
++
++	_, most, motor := cam.state()
++	if most != 2 {
++		t.Errorf("%d sessions, want 2", most)
++	}
++	if len(motor) != 20 || motor[0] != 1 || motor[3] != 4 {
++		t.Errorf("motor steps: %v", motor)
++	}
++
++	_ = p1.Stop()
++	_ = p2.Stop()
++	cam.waitIdle(t)
++}
++
++func TestProbeLensesOverNetwork(t *testing.T) {
++	cam := newFakeCamera(t)
++
++	res, err := ProbeLenses(cam.url(t, ""), 500*time.Millisecond)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if res.Error != "" || res.Protocol != "cs2+tcp" || len(res.Streams) != 2 {
++		b, _ := json.Marshal(res)
++		t.Fatalf("%s", b)
++	}
++	for i, tag := range []string{"0x000E", "0x014E"} {
++		if s := res.Streams[i]; s.Tag != tag || s.Packets < 20 || s.Keyframes < 1 {
++			t.Errorf("lens %d: %+v", i+1, *s)
++		}
++	}
++	if _, most, _ := cam.state(); most != 1 {
++		t.Errorf("both lenses must share one session, got %d", most)
++	}
++	cam.waitIdle(t)
++}
+diff --git a/pkg/xiaomi/miss/lenses.go b/pkg/xiaomi/miss/lenses.go
+new file mode 100644
+index 0000000..a6f8dae
+--- /dev/null
++++ b/pkg/xiaomi/miss/lenses.go
+@@ -0,0 +1,135 @@
++package miss
++
++import (
++	"encoding/binary"
++	"fmt"
++	"sort"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/AlexxIT/go2rtc/pkg/h264/annexb"
++	"github.com/AlexxIT/go2rtc/pkg/h265"
++)
++
++// LensProbe is the answer to "can this camera send both lenses over one session,
++// and how do we tell their packets apart?"
++type LensProbe struct {
++	Protocol string       `json:"protocol"`
++	Seconds  float64      `json:"seconds"`
++	Streams  []*LensStats `json:"streams"`
++	Error    string       `json:"error,omitempty"`
++}
++
++// LensStats groups video packets by the top half of the flags word in the media
++// header. On the CW500 Dual this half differs between the lenses by the bits of
++// mask 0x0140 (measured by lubos-hnanicek/xiaomi-camera-viewer).
++type LensStats struct {
++	Tag       string `json:"tag"`
++	Codec     string `json:"codec"`
++	Packets   int    `json:"packets"`
++	Bytes     int    `json:"bytes"`
++	Keyframes int    `json:"keyframes"`
++	Width     uint16 `json:"width,omitempty"`
++	Height    uint16 `json:"height,omitempty"`
++}
++
++// ProbeLenses opens a session of its own and closes it before returning.
++func ProbeLenses(rawURL string, duration time.Duration) (*LensProbe, error) {
++	client, err := NewClient(rawURL)
++	if err != nil {
++		return nil, err
++	}
++	defer client.Close()
++
++	return client.probeLenses(duration)
++}
++
++func (c *Client) probeLenses(duration time.Duration) (*LensProbe, error) {
++	const quality = 3 // HD on all known dual-lens models
++
++	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
++	data = fmt.Appendf(data, `{"videoquality":%d,"videoquality2":%d,"enableaudio":0}`, quality, quality)
++	if err := c.WriteCommand(data); err != nil {
++		return nil, err
++	}
++
++	// Video arrives many times a second, so the loop ends by itself. The deadline
++	// is for a silent camera, and it is late enough to keep a healthy session
++	// open for StopMedia: an expired deadline kills the connection.
++	start := time.Now()
++	_ = c.SetDeadline(start.Add(duration + 5*time.Second))
++
++	res := &LensProbe{Protocol: c.Protocol(), Streams: []*LensStats{}}
++	stats := map[string]*LensStats{}
++
++	for time.Since(start) < duration {
++		pkt, err := c.ReadPacket()
++		if err != nil {
++			// The camera hung up or stayed silent. That is an answer too: some
++			// models refuse this request.
++			res.Error = err.Error()
++			break
++		}
++
++		var codec string
++		switch pkt.CodecID {
++		case codecH264:
++			codec = "H264"
++		case codecH265:
++			codec = "H265"
++		default:
++			continue
++		}
++
++		tag := fmt.Sprintf("0x%04X", pkt.Flags>>16)
++		s := stats[tag+codec]
++		if s == nil {
++			s = &LensStats{Tag: tag, Codec: codec}
++			stats[tag+codec] = s
++			res.Streams = append(res.Streams, s)
++		}
++		s.Packets++
++		s.Bytes += len(pkt.Payload)
++		s.inspect(pkt.CodecID, annexb.EncodeToAVCC(pkt.Payload))
++	}
++
++	res.Seconds = time.Since(start).Round(100 * time.Millisecond).Seconds()
++	if res.Error == "" {
++		_ = c.StopMedia()
++	}
++
++	sort.Slice(res.Streams, func(i, j int) bool { return res.Streams[i].Tag < res.Streams[j].Tag })
++	return res, nil
++}
++
++func (s *LensStats) inspect(codecID uint32, avcc []byte) {
++	for len(avcc) > 4 {
++		size := annexb.AVCCNALUSize(avcc)
++		if size <= 4 || size > len(avcc) {
++			return
++		}
++		nalu := avcc[4:size]
++
++		if codecID == codecH265 {
++			switch h265.NALUType(avcc) {
++			case h265.NALUTypeSPS:
++				if sps := h265.DecodeSPS(nalu); sps != nil {
++					s.Width, s.Height = sps.Size()
++				}
++			case h265.NALUTypeIFrame, h265.NALUTypeIFrame2, h265.NALUTypeIFrame3:
++				s.Keyframes++
++			}
++		} else {
++			switch h264.NALUType(avcc) {
++			case h264.NALUTypeSPS:
++				if sps := h264.DecodeSPS(nalu); sps != nil {
++					s.Width, s.Height = sps.Size()
++				}
++			case h264.NALUTypeIFrame:
++				s.Keyframes++
++			}
++		}
++
++		avcc = avcc[size:]
++	}
++}
+diff --git a/pkg/xiaomi/miss/lenses_test.go b/pkg/xiaomi/miss/lenses_test.go
+new file mode 100644
+index 0000000..e5a89fc
+--- /dev/null
++++ b/pkg/xiaomi/miss/lenses_test.go
+@@ -0,0 +1,142 @@
++package miss
++
++import (
++	"encoding/binary"
++	"encoding/hex"
++	"errors"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
++)
++
++// fakeConn plays back media packets and records commands.
++type fakeConn struct {
++	key      []byte
++	packets  [][2][]byte
++	end      error // returned after the last packet
++	commands []string
++}
++
++func (f *fakeConn) Protocol() string                      { return "fake" }
++func (f *fakeConn) Version() string                       { return "fake" }
++func (f *fakeConn) ReadCommand() (uint32, []byte, error)  { return 0, nil, errors.New("none") }
++func (f *fakeConn) WritePacket(hdr, payload []byte) error { return nil }
++func (f *fakeConn) RemoteAddr() net.Addr                  { return nil }
++func (f *fakeConn) SetDeadline(time.Time) error           { return nil }
++func (f *fakeConn) Close() error                          { return nil }
++func (f *fakeConn) ReadPacket() (hdr, payload []byte, err error) {
++	if len(f.packets) == 0 {
++		return nil, nil, f.end
++	}
++	p := f.packets[0]
++	f.packets = f.packets[1:]
++	return p[0], p[1], nil
++}
++
++func (f *fakeConn) WriteCommand(cmd uint32, data []byte) error {
++	plain, err := crypto.Decode(data, f.key)
++	if err != nil {
++		return err
++	}
++	if cmd != cmdEncoded {
++		return errors.New("command is not encoded")
++	}
++	f.commands = append(f.commands, hex.EncodeToString(plain[:4])+string(plain[4:]))
++	return nil
++}
++
++func (f *fakeConn) add(t *testing.T, codec, flags uint32, payload string) {
++	t.Helper()
++	raw, err := hex.DecodeString(strings.ReplaceAll(payload, " ", ""))
++	if err != nil {
++		t.Fatal(err)
++	}
++	enc, err := crypto.Encode(raw, f.key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hdr := make([]byte, hdrSize)
++	binary.LittleEndian.PutUint32(hdr[4:], codec)
++	binary.LittleEndian.PutUint32(hdr[12:], flags)
++	f.packets = append(f.packets, [2][]byte{hdr, enc})
++}
++
++func newFake(end error) (*Client, *fakeConn) {
++	key := make([]byte, 32)
++	for i := range key {
++		key[i] = byte(i)
++	}
++	conn := &fakeConn{key: key, end: end}
++	return &Client{Conn: conn, key: key, model: ModelC300EU}, conn
++}
++
++const (
++	keyframe = "00000001 2601 AABBCCDD" // H265 IDR
++	pframe   = "00000001 0201 AABBCCDD" // H265 TRAIL_R
++)
++
++func TestProbeLenses(t *testing.T) {
++	client, conn := newFake(errors.New("timeout"))
++
++	// the same media channel carries both lenses, in any order
++	conn.add(t, codecH265, 0x000E0000, keyframe)
++	conn.add(t, codecH265, 0x014E0000, keyframe)
++	conn.add(t, codecOPUS, 0x000E0000, "00")
++	conn.add(t, codecH265, 0x014E0000, pframe)
++	conn.add(t, codecH265, 0x000E0000, pframe)
++	conn.add(t, codecH265, 0x000E0000, pframe)
++
++	res, err := client.probeLenses(time.Minute)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	want := `00000102{"videoquality":3,"videoquality2":3,"enableaudio":0}`
++	if conn.commands[0] != want {
++		t.Errorf("command %s, want %s", conn.commands[0], want)
++	}
++	if len(res.Streams) != 2 {
++		t.Fatalf("%d streams, want 2", len(res.Streams))
++	}
++	for i, want := range []LensStats{
++		{Tag: "0x000E", Codec: "H265", Packets: 3, Bytes: 30, Keyframes: 1},
++		{Tag: "0x014E", Codec: "H265", Packets: 2, Bytes: 20, Keyframes: 1},
++	} {
++		if *res.Streams[i] != want {
++			t.Errorf("stream %d: %+v, want %+v", i, *res.Streams[i], want)
++		}
++	}
++	if res.Error == "" {
++		t.Error("a session that ends early must be reported")
++	}
++}
++
++func TestStartMediaC300Dual(t *testing.T) {
++	for _, test := range []struct{ channel, quality, want string }{
++		{"", "", `00000102{"videoquality":3,"enableaudio":1}`},
++		{"", "sd", `00000102{"videoquality":1,"enableaudio":1}`},
++		{"2", "", `00000102{"videoquality":-1,"videoquality2":3,"enableaudio":1}`},
++		{"2", "sd", `00000102{"videoquality":-1,"videoquality2":1,"enableaudio":1}`},
++	} {
++		client, conn := newFake(nil)
++		if err := client.StartMedia(test.channel, test.quality, ""); err != nil {
++			t.Fatal(err)
++		}
++		if conn.commands[0] != test.want {
++			t.Errorf("channel=%q quality=%q: %s, want %s", test.channel, test.quality, conn.commands[0], test.want)
++		}
++	}
++}
++
++func TestMotor(t *testing.T) {
++	client, conn := newFake(nil)
++	if err := client.Motor(3); err != nil {
++		t.Fatal(err)
++	}
++	if want := `00000112{"operation":3}`; conn.commands[0] != want {
++		t.Errorf("command %s, want %s", conn.commands[0], want)
++	}
++}
+-- 
+2.43.0
+

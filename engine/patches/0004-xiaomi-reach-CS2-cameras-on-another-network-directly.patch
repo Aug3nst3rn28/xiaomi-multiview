@@ -1,0 +1,1467 @@
+From fe5081ba75d7b4310655f334745a493c2b8d6e78 Mon Sep 17 00:00:00 2001
+From: multiview <multiview@localhost>
+Date: Fri, 25 Dec 2026 12:57:22 +0800
+Subject: [PATCH 4/4] xiaomi: reach CS2 cameras on another network, directly or
+ through a relay
+
+The client asks Xiaomi's P2P servers (init_string from miss_get_vendor) for the
+camera, opens a direct path, and falls back to a relay, with the message order
+and timing of the official client. The local network is tried first.
+
+Also: a time limit for the login, and the session ends when a remote camera
+closes it.
+---
+ internal/xiaomi/cameras.go         |   8 +-
+ internal/xiaomi/xiaomi.go          |   9 +-
+ pkg/xiaomi/miss/client.go          |  13 +-
+ pkg/xiaomi/miss/cs2/conn.go        |  16 +-
+ pkg/xiaomi/miss/cs2/remote.go      | 575 ++++++++++++++++++++++++++++
+ pkg/xiaomi/miss/cs2/remote_test.go | 595 +++++++++++++++++++++++++++++
+ pkg/xiaomi/miss/remote_test.go     |  91 +++++
+ 7 files changed, 1296 insertions(+), 11 deletions(-)
+ create mode 100644 pkg/xiaomi/miss/cs2/remote.go
+ create mode 100644 pkg/xiaomi/miss/cs2/remote_test.go
+ create mode 100644 pkg/xiaomi/miss/remote_test.go
+
+diff --git a/internal/xiaomi/cameras.go b/internal/xiaomi/cameras.go
+index a1d3e52..1754d10 100644
+--- a/internal/xiaomi/cameras.go
++++ b/internal/xiaomi/cameras.go
+@@ -21,7 +21,7 @@ import (
+ //	GET  /api/xiaomi/cameras?id=<user>&region=<region>
+ //	GET  /api/xiaomi/prop?id=&region=&did=&prop=<siid.piid>[&prop=...]
+ //	POST /api/xiaomi/prop?id=&region=&did=&prop=<siid.piid>&value=<bool|number>
+-//	GET  /api/xiaomi/lenses?id=&region=&did=&model=&ip=[&seconds=6]
++//	GET  /api/xiaomi/lenses?id=&region=&did=&model=[&ip=][&seconds=6]
+ //	POST /api/xiaomi/logout?id=<user>
+ func initCameras() {
+ 	api.HandleFunc("api/xiaomi/cameras", apiCameras)
+@@ -45,7 +45,7 @@ type Camera struct {
+ 	Room   string `json:"room,omitempty"`
+ 
+ 	// Local tells if the camera's address is in a network of this computer.
+-	// Cameras answer only on their own network. Missing if there is no address.
++	// Other cameras need the internet. Missing if there is no address.
+ 	Local *bool `json:"local,omitempty"`
+ }
+ 
+@@ -454,8 +454,8 @@ func apiLenses(w http.ResponseWriter, r *http.Request) {
+ 		seconds = s
+ 	}
+ 
+-	if query.Get("ip") == "" || query.Get("did") == "" {
+-		http.Error(w, "id, region, did, model and ip are required", http.StatusBadRequest)
++	if query.Get("did") == "" {
++		http.Error(w, "id, region, did and model are required", http.StatusBadRequest)
+ 		return
+ 	}
+ 
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index 796d549..2e8be44 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -217,7 +217,8 @@ func getMissURL(url *url.URL) (string, error) {
+ 		Vendor struct {
+ 			ID     byte `json:"vendor"`
+ 			Params struct {
+-				UID string `json:"p2p_id"`
++				UID     string `json:"p2p_id"`
++				Servers string `json:"init_string"`
+ 			} `json:"vendor_params"`
+ 		} `json:"vendor"`
+ 		PublicKey string `json:"public_key"`
+@@ -233,8 +234,12 @@ func getMissURL(url *url.URL) (string, error) {
+ 	query.Set("sign", v.Sign)
+ 	query.Set("vendor", getVendorName(v.Vendor.ID))
+ 
+-	if v.Vendor.ID == 1 {
++	switch v.Vendor.ID {
++	case 1:
++		query.Set("uid", v.Vendor.Params.UID)
++	case 4: // lets the client find the camera on another network
+ 		query.Set("uid", v.Vendor.Params.UID)
++		query.Set("servers", v.Vendor.Params.Servers)
+ 	}
+ 
+ 	url.RawQuery = query.Encode()
+diff --git a/pkg/xiaomi/miss/client.go b/pkg/xiaomi/miss/client.go
+index d52a27c..08da9a6 100644
+--- a/pkg/xiaomi/miss/client.go
++++ b/pkg/xiaomi/miss/client.go
+@@ -55,7 +55,11 @@ func NewClient(rawURL string) (*Client, error) {
+ 	var conn Conn
+ 	switch s := query.Get("vendor"); s {
+ 	case "cs2":
+-		conn, err = cs2.Dial(u.Host, query.Get("transport"))
++		if uid, servers := query.Get("uid"), query.Get("servers"); uid != "" && servers != "" {
++			conn, err = cs2.DialRemote(u.Host, query.Get("transport"), uid, servers)
++		} else {
++			conn, err = cs2.Dial(u.Host, query.Get("transport"))
++		}
+ 	case "tutk":
+ 		conn, err = tutk.Dial(u.Host, query.Get("uid"), "Miss", "client")
+ 	default:
+@@ -66,15 +70,22 @@ func NewClient(rawURL string) (*Client, error) {
+ 		return nil, err
+ 	}
+ 
++	// A camera that took the connection and then went silent must not block forever.
++	_ = conn.SetDeadline(time.Now().Add(loginTimeout))
++
+ 	err = login(conn, query.Get("client_public"), query.Get("sign"))
+ 	if err != nil {
+ 		_ = conn.Close()
+ 		return nil, err
+ 	}
+ 
++	_ = conn.SetDeadline(time.Time{})
++
+ 	return &Client{Conn: conn, key: key, model: model, subdid: query.Get("subdid")}, nil
+ }
+ 
++const loginTimeout = 10 * time.Second
++
+ type Client struct {
+ 	Conn
+ 	key    []byte
+diff --git a/pkg/xiaomi/miss/cs2/conn.go b/pkg/xiaomi/miss/cs2/conn.go
+index 8f08dd3..37e8d7a 100644
+--- a/pkg/xiaomi/miss/cs2/conn.go
++++ b/pkg/xiaomi/miss/cs2/conn.go
+@@ -14,11 +14,14 @@ import (
+ )
+ 
+ func Dial(host, transport string) (*Conn, error) {
+-	conn, err := handshake(host, transport)
++	conn, err := handshake(host, transport, nil)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return newConn(conn), nil
++}
+ 
++func newConn(conn net.Conn) *Conn {
+ 	_, isTCP := conn.(*tcpConn)
+ 
+ 	// Channel 2 - media. Some devices (hub mxiang.camera.mwc10) send audio
+@@ -36,7 +39,7 @@ func Dial(host, transport string) (*Conn, error) {
+ 		done: make(chan struct{}),
+ 	}
+ 	go c.worker()
+-	return c, nil
++	return c
+ }
+ 
+ const dataChannels = 4
+@@ -73,7 +76,9 @@ const (
+ 	msgCloseAck  = 0xF1
+ )
+ 
+-func handshake(host, transport string) (net.Conn, error) {
++// handshake finds the camera on the local network. If the id is known, it skips
++// another camera that has the same address on this network.
++func handshake(host, transport string, id *deviceID) (net.Conn, error) {
+ 	conn, err := newUDPConn(host, 32108)
+ 	if err != nil {
+ 		return nil, err
+@@ -83,7 +88,7 @@ func handshake(host, transport string) (net.Conn, error) {
+ 
+ 	req := []byte{magic, msgLanSearch, 0, 0}
+ 	res, err := conn.(*udpConn).WriteUntil(req, func(res []byte) bool {
+-		return res[1] == msgPunchPkt
++		return res[1] == msgPunchPkt && (id == nil || id.match(res[4:]))
+ 	})
+ 	if err != nil {
+ 		_ = conn.Close()
+@@ -199,6 +204,9 @@ func (c *Conn) Protocol() string {
+ 	if c.isTCP {
+ 		return "cs2+tcp"
+ 	}
++	if conn, ok := c.Conn.(*remoteConn); ok {
++		return conn.protocol()
++	}
+ 	return "cs2+udp"
+ }
+ 
+diff --git a/pkg/xiaomi/miss/cs2/remote.go b/pkg/xiaomi/miss/cs2/remote.go
+new file mode 100644
+index 0000000..236684e
+--- /dev/null
++++ b/pkg/xiaomi/miss/cs2/remote.go
+@@ -0,0 +1,575 @@
++package cs2
++
++import (
++	"bytes"
++	"encoding/binary"
++	"errors"
++	"net"
++	"net/netip"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// Connection to a camera on another network.
++//
++// Every camera stays logged in to a few P2P servers. The Mi Home cloud tells the
++// app the camera's P2P ID and the servers' addresses (miss_get_vendor: p2p_id and
++// init_string). There are two ways to the camera, and both are tried:
++//
++// Direct. The app asks the servers for the camera. The servers tell each side the
++// other side's public address (punch to). Both sides send punch packets, which
++// opens their routers, until the camera answers ready.
++//
++// Relay, when the routers do not let a direct path through. The app gets a list of
++// relays from the servers, takes the one that answers first, and asks the servers
++// to send the camera there. Both sides show the relay the same mark, and the relay
++// answers ready.
++//
++// After ready it is the same protocol as on the local network, only the packets go
++// to the camera's public address or to the relay.
++
++const (
++	serverPort = 32100
++
++	msgHello       = 0x00
++	msgP2PReq      = 0x20
++	msgP2PReqAck   = 0x21
++	msgPunchTo     = 0x40
++	msgListReq     = 0x67
++	msgListReqAck  = 0x69
++	msgRlyHello    = 0x70
++	msgRlyHelloAck = 0x71
++	msgRlyPort     = 0x72
++	msgRlyPortAck  = 0x73
++	msgRlyReq      = 0x80
++	msgRlyReqAck   = 0x81
++	msgRlyTo       = 0x82
++	msgRlyPkt      = 0x83
++	msgRlyRdy      = 0x84
++
++	statusOffline = -2 // the camera is known, but not logged in; other values: unknown camera
++)
++
++const (
++	// lanHeadStart is how long the local network has to answer before the servers
++	// are asked. A camera on the same network answers within milliseconds.
++	lanHeadStart = 400 * time.Millisecond
++
++	remoteTimeout = 10 * time.Second
++	remoteTick    = 100 * time.Millisecond
++
++	// refusedTimeout is shorter: once every server has said that the camera is not
++	// logged in, waiting for the full timeout rarely helps.
++	refusedTimeout = 4 * time.Second
++)
++
++var (
++	ErrOffline   = errors.New("cs2: camera is offline: it is not connected to Xiaomi's servers")
++	ErrUnknownID = errors.New("cs2: Xiaomi's servers do not know this camera")
++	ErrNoServers = errors.New("cs2: no answer from Xiaomi's servers, UDP may be blocked on this network")
++	ErrNoPath    = errors.New("cs2: camera is online, but neither a direct path nor a relay worked")
++
++	errClosed = errors.New("the camera closed the connection")
++)
++
++// DialRemote connects to a camera on this network or, if it is not here, over the
++// internet. The uid and the servers are p2p_id and init_string from the cloud.
++func DialRemote(host, transport, uid, servers string) (*Conn, error) {
++	id, err := parseID(uid)
++	if err != nil {
++		return Dial(host, transport) // the local network needs no ID
++	}
++
++	type result struct {
++		conn net.Conn
++		err  error
++	}
++
++	lan := make(chan result, 1)
++	go func() {
++		conn, err := handshake(host, transport, &id)
++		lan <- result{conn, err}
++	}()
++
++	select {
++	case res := <-lan:
++		if res.err == nil {
++			return newConn(res.conn), nil
++		}
++		lan = nil
++	case <-time.After(lanHeadStart):
++	}
++
++	wan := make(chan result, 1)
++	go func() {
++		addrs, err := resolveServers(servers)
++		if err != nil {
++			wan <- result{nil, err}
++			return
++		}
++		conn, err := dialServers(id, addrs, remoteTimeout)
++		if err != nil {
++			wan <- result{nil, err}
++			return
++		}
++		wan <- result{conn, nil}
++	}()
++
++	// The camera has only a few viewer slots, so the slower path gives its slot back.
++	discard := func(ch chan result) {
++		if ch != nil {
++			if res := <-ch; res.err == nil {
++				_, _ = res.conn.Write([]byte{magic, msgClose, 0, 0})
++				_ = res.conn.Close()
++			}
++		}
++	}
++
++	for {
++		select {
++		case res := <-lan:
++			lan = nil
++			if res.err == nil {
++				go discard(wan)
++				return newConn(res.conn), nil
++			}
++			if wan == nil {
++				return nil, err
++			}
++		case res := <-wan:
++			wan = nil
++			if res.err == nil {
++				go discard(lan)
++				return newConn(res.conn), nil
++			}
++			err = res.err // it says more than a timeout on the local network
++			if lan == nil {
++				return nil, err
++			}
++		}
++	}
++}
++
++// deviceID is a P2P ID in its wire format: prefix (8 bytes), serial number, check code (8 bytes).
++type deviceID [20]byte
++
++// parseID accepts ABCDEF-123456-GHIJK, with or without the dashes.
++func parseID(s string) (id deviceID, err error) {
++	s = strings.ToUpper(strings.ReplaceAll(s, "-", ""))
++	i := strings.IndexFunc(s, func(r rune) bool { return r < 'A' || r > 'Z' })
++	j := strings.LastIndexFunc(s, func(r rune) bool { return r < 'A' || r > 'Z' }) + 1
++	if i < 1 || i > 7 || len(s)-j < 1 || len(s)-j > 7 {
++		return id, errors.New("cs2: wrong camera P2P ID")
++	}
++	serial, err := strconv.ParseUint(s[i:j], 10, 31)
++	if err != nil {
++		return id, errors.New("cs2: wrong camera P2P ID")
++	}
++	copy(id[:8], s[:i])
++	binary.BigEndian.PutUint32(id[8:], uint32(serial))
++	copy(id[12:], s[j:])
++	return id, nil
++}
++
++func (id *deviceID) match(b []byte) bool {
++	return len(b) >= len(id) && bytes.Equal(b[:len(id)], id[:])
++}
++
++var serversKey = [54]byte{
++	0x49, 0x59, 0x43, 0x3D, 0xB5, 0xBF, 0x6D, 0xA3, 0x47, 0x53, 0x4F, 0x61, 0x65, 0xE3, 0x71, 0xE9, 0x67, 0x7F,
++	0x02, 0x03, 0x0B, 0xAD, 0xB3, 0x89, 0x2B, 0x2F, 0x35, 0xC1, 0x6B, 0x8B, 0x95, 0x97, 0x11, 0xE5, 0xA7, 0x0D,
++	0xEF, 0xF1, 0x05, 0x07, 0x83, 0xFB, 0x9D, 0x3B, 0xC5, 0xC7, 0x13, 0x17, 0x1D, 0x1F, 0x25, 0x29, 0xD3, 0xDF,
++}
++
++// decodeServers turns init_string into host names. Each byte is written as two
++// letters A..P and is mixed with a fixed key and all the bytes before it.
++func decodeServers(s string) ([]string, error) {
++	s, secret, _ := strings.Cut(s, ":")
++	if secret != "" {
++		return nil, errors.New("cs2: server list with a packet key is not supported")
++	}
++
++	if len(s)%2 != 0 {
++		return nil, errors.New("cs2: wrong server list")
++	}
++
++	text := make([]byte, len(s)/2)
++	sum := byte(0x39)
++	for i := range text {
++		hi, lo := s[2*i]-'A', s[2*i+1]-'A'
++		if hi > 15 || lo > 15 {
++			return nil, errors.New("cs2: wrong server list")
++		}
++		text[i] = hi<<4 | lo ^ serversKey[i%len(serversKey)] ^ sum
++		sum ^= text[i]
++	}
++
++	var hosts []string
++	for _, host := range strings.Split(string(text), ",") {
++		if host == "" {
++			continue // the list ends with a comma
++		}
++		for _, c := range []byte(host) {
++			if c != '.' && c != '-' && (c < '0' || c > '9') && (c|0x20 < 'a' || c|0x20 > 'z') {
++				return nil, errors.New("cs2: wrong server list")
++			}
++		}
++		hosts = append(hosts, host)
++	}
++	if len(hosts) == 0 {
++		return nil, errors.New("cs2: empty server list")
++	}
++	return hosts[:min(len(hosts), 3)], nil // the official library uses three
++}
++
++func resolveServers(servers string) ([]netip.AddrPort, error) {
++	hosts, err := decodeServers(servers)
++	if err != nil {
++		return nil, err
++	}
++	var addrs []netip.AddrPort
++	for _, host := range hosts {
++		// one server that cannot be found should not stop the others
++		if ip, err := net.ResolveIPAddr("ip4", host); err == nil {
++			addr, _ := netip.AddrFromSlice(ip.IP.To4())
++			if a := netip.AddrPortFrom(addr, serverPort); a.IsValid() && !slices.Contains(addrs, a) {
++				addrs = append(addrs, a)
++			}
++		}
++	}
++	if len(addrs) == 0 {
++		return nil, errors.New("cs2: can't find Xiaomi's servers, check the internet connection")
++	}
++	return addrs, nil
++}
++
++const addrSize = 16
++
++// appendAddr writes a socket address the way the servers expect it: the family is
++// big endian, the port and the IP are byte swapped.
++func appendAddr(b []byte, addr netip.AddrPort) []byte {
++	ip, port := addr.Addr().As4(), addr.Port()
++	b = append(b, 0, 2, byte(port), byte(port>>8), ip[3], ip[2], ip[1], ip[0])
++	return append(b, make([]byte, 8)...)
++}
++
++func readAddr(b []byte) (addr netip.AddrPort, ok bool) {
++	if len(b) < addrSize {
++		return addr, false
++	}
++	port := uint16(b[3])<<8 | uint16(b[2])
++	ip := netip.AddrFrom4([4]byte{b[7], b[6], b[5], b[4]})
++	return netip.AddrPortFrom(ip, port), port != 0 && !ip.IsUnspecified() && !ip.IsMulticast() &&
++		ip != netip.AddrFrom4([4]byte{255, 255, 255, 255})
++}
++
++// What the search for a relay is waiting for.
++const (
++	relayList  = iota + 1 // the servers' list of relays
++	relayHello            // the first relay to answer
++	relayPort             // the port that relay opens for this session
++	relayReady            // the camera at the relay
++)
++
++type finder struct {
++	conn    *net.UDPConn
++	id      deviceID
++	servers []netip.AddrPort
++	local   netip.AddrPort
++
++	accepted time.Time           // when the first server found the camera
++	refused  map[netip.Addr]int8 // servers that did not, and why
++
++	phase   int
++	attempt int
++	state   int
++	relays  []netip.AddrPort
++	relay   netip.AddrPort
++	tried   map[netip.Addr]bool // relays that did not work
++	mark    uint32
++}
++
++// dialServers finds the camera through the servers, with the message order and the
++// timing of the official library.
++func dialServers(id deviceID, servers []netip.AddrPort, timeout time.Duration) (*remoteConn, error) {
++	conn, err := net.ListenUDP("udp4", nil)
++	if err != nil {
++		return nil, err
++	}
++	// HD video comes in bursts of more than 100 packets
++	_ = conn.SetReadBuffer(1 << 20)
++
++	f := &finder{
++		conn: conn, id: id, servers: servers, local: localAddr(conn, servers[0]),
++		refused: map[netip.Addr]int8{}, tried: map[netip.Addr]bool{},
++	}
++
++	res, err := f.run(timeout)
++	if err != nil {
++		_ = conn.Close()
++		return nil, err
++	}
++	_ = conn.SetReadDeadline(time.Time{})
++	return res, nil
++}
++
++// localAddr is the address on this network. The servers pass it on, so two devices
++// behind the same router can find each other without leaving it.
++func localAddr(conn *net.UDPConn, server netip.AddrPort) netip.AddrPort {
++	port := conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
++	ip := netip.IPv4Unspecified()
++	if c, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(server)); err == nil {
++		ip = c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
++		_ = c.Close()
++	}
++	return netip.AddrPortFrom(ip, port)
++}
++
++func (f *finder) run(timeout time.Duration) (*remoteConn, error) {
++	f.toServers(msgHello, nil)
++
++	buf := make([]byte, 1500)
++	start := time.Now()
++
++	for next := start; ; {
++		if now := time.Now(); !now.Before(next) {
++			elapsed := now.Sub(start)
++			nobody := f.accepted.IsZero() && len(f.refused) == len(f.servers)
++			if elapsed >= timeout || nobody && elapsed >= refusedTimeout {
++				return nil, f.reason()
++			}
++			f.tick(now)
++			next = next.Add(remoteTick)
++		}
++
++		_ = f.conn.SetReadDeadline(next)
++		n, from, err := f.conn.ReadFromUDPAddrPort(buf)
++		if err != nil {
++			var netErr net.Error
++			if errors.As(err, &netErr) && netErr.Timeout() {
++				continue
++			}
++			return nil, err
++		}
++		if n < 4 || buf[0] != magic {
++			continue
++		}
++
++		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
++		if conn := f.handle(buf[1], buf[4:n], from); conn != nil {
++			return conn, nil
++		}
++	}
++}
++
++func (f *finder) reason() error {
++	if !f.accepted.IsZero() {
++		return ErrNoPath
++	}
++	if len(f.refused) == 0 {
++		return ErrNoServers
++	}
++	for _, status := range f.refused {
++		if status == statusOffline {
++			return ErrOffline
++		}
++	}
++	return ErrUnknownID
++}
++
++// tick runs every 100 ms. It asks for a direct path until 250 ms after a server has
++// found the camera. From then on it also looks for a relay.
++func (f *finder) tick(now time.Time) {
++	if f.phase > 0 {
++		f.phase++
++	} else if !f.accepted.IsZero() && now.Sub(f.accepted) >= 250*time.Millisecond {
++		f.phase = 2
++	}
++
++	switch f.phase {
++	case 0:
++		f.askDirect()
++	case 3, 5, 7:
++		f.askRelay()
++	case 10:
++		f.phase = 1
++		f.askDirect()
++	}
++}
++
++func (f *finder) askDirect() {
++	f.toServers(msgP2PReq, appendAddr(f.id[:], f.local))
++}
++
++func (f *finder) askRelay() {
++	if f.attempt++; f.attempt%10 == 1 { // about every 3 seconds
++		if f.relay.IsValid() {
++			f.tried[f.relay.Addr()] = true
++			f.relay = netip.AddrPort{}
++		}
++		f.state = relayList
++	}
++
++	// repeat the question that has no answer yet
++	switch f.state {
++	case relayList:
++		f.toServers(msgListReq, f.id[:])
++	case relayHello:
++		f.greetRelays()
++	case relayPort:
++		f.send(f.relay, msgRlyPort, nil)
++	case relayReady:
++		f.requestRelay()
++	}
++}
++
++func (f *finder) greetRelays() {
++	for _, relay := range f.relays {
++		if !f.tried[relay.Addr()] {
++			f.send(relay, msgRlyHello, nil)
++		}
++	}
++}
++
++func (f *finder) requestRelay() {
++	body := appendAddr(f.id[:], f.relay)
++	f.toServers(msgRlyReq, binary.BigEndian.AppendUint32(body, f.mark))
++}
++
++func (f *finder) handle(msg byte, body []byte, from netip.AddrPort) *remoteConn {
++	switch msg {
++	case msgP2PReqAck:
++		if len(body) == 0 || !f.accepted.IsZero() {
++			break
++		}
++		if status := int8(body[0]); status == 0 {
++			f.accepted = time.Now()
++		} else {
++			f.refused[from.Addr()] = status
++		}
++
++	case msgPunchTo: // from a server: the camera's address
++		if addr, ok := readAddr(body); ok {
++			for range 4 {
++				f.send(addr, msgPunchPkt, f.id[:])
++			}
++		}
++
++	case msgPunchPkt: // from the camera: the path from there to here is open
++		if f.id.match(body) {
++			f.send(from, msgPunchPkt, f.id[:])
++		}
++
++	case msgP2PRdyUDP: // from the camera: both ways are open
++		if f.id.match(body) {
++			return &remoteConn{UDPConn: f.conn, peer: from}
++		}
++
++	case msgListReqAck:
++		if f.state != relayList || len(body) < 4 {
++			break
++		}
++		f.relays = f.relays[:0]
++		for i, b := 0, body[4:]; i < int(body[0]) && len(b) >= addrSize; i, b = i+1, b[addrSize:] {
++			if addr, ok := readAddr(b); ok {
++				f.relays = append(f.relays, addr)
++			}
++		}
++		if len(f.relays) != 0 {
++			f.state = relayHello
++			f.greetRelays()
++		}
++
++	case msgRlyHelloAck: // the first relay to answer is the nearest
++		if f.state == relayHello {
++			f.state = relayPort
++			f.relay = from
++			f.send(from, msgRlyPort, nil)
++		}
++
++	case msgRlyPortAck:
++		if f.state == relayPort && len(body) >= 6 && from.Addr() == f.relay.Addr() {
++			f.state = relayReady
++			f.mark = binary.BigEndian.Uint32(body)
++			f.relay = netip.AddrPortFrom(from.Addr(), binary.BigEndian.Uint16(body[4:]))
++			f.requestRelay()
++		}
++
++	case msgRlyTo: // from a server: go to this relay and show this mark
++		if addr, ok := readAddr(body); ok && len(body) >= addrSize+4 {
++			pkt := append(bytes.Clone(body[addrSize:addrSize+4]), f.id[:]...)
++			pkt = append(pkt, 0, 0, 0, 0) // 0 - app, 1 - camera
++			for range 4 {
++				f.send(addr, msgRlyPkt, pkt)
++			}
++		}
++
++	case msgRlyRdy: // from the relay: the camera is there too
++		if f.id.match(body) {
++			return &remoteConn{UDPConn: f.conn, peer: from, relay: true}
++		}
++	}
++	return nil
++}
++
++func (f *finder) toServers(msg byte, body []byte) {
++	for _, server := range f.servers {
++		f.send(server, msg, body)
++	}
++}
++
++func (f *finder) send(addr netip.AddrPort, msg byte, body []byte) {
++	b := append([]byte{magic, msg, byte(len(body) >> 8), byte(len(body))}, body...)
++	_, _ = f.conn.WriteToUDPAddrPort(b, addr) // lost packets are repeated anyway
++}
++
++// remoteConn is a session with a camera on another network, direct or relayed.
++type remoteConn struct {
++	*net.UDPConn
++	peer  netip.AddrPort
++	relay bool
++}
++
++func (c *remoteConn) protocol() string {
++	if c.relay {
++		return "cs2+relay"
++	}
++	return "cs2+p2p"
++}
++
++// Read skips packets from other senders and late messages from the search.
++func (c *remoteConn) Read(b []byte) (int, error) {
++	for {
++		n, from, err := c.ReadFromUDPAddrPort(b)
++		if err != nil {
++			return 0, err
++		}
++		if n < 4 || b[0] != magic || b[1] < msgDrw ||
++			from.Port() != c.peer.Port() || from.Addr().Unmap() != c.peer.Addr() {
++			continue
++		}
++		if b[1] == msgClose {
++			return 0, errClosed
++		}
++		return n, nil
++	}
++}
++
++func (c *remoteConn) Write(b []byte) (int, error) {
++	return c.WriteToUDPAddrPort(b, c.peer)
++}
++
++func (c *remoteConn) RemoteAddr() net.Addr {
++	return net.UDPAddrFromAddrPort(c.peer)
++}
++
++// Close repeats the goodbye, because on the way through the internet it can get
++// lost. Without it the camera keeps the viewer slot busy for several seconds.
++func (c *remoteConn) Close() error {
++	for range 2 {
++		_, _ = c.Write([]byte{magic, msgClose, 0, 0})
++	}
++	return c.UDPConn.Close()
++}
+diff --git a/pkg/xiaomi/miss/cs2/remote_test.go b/pkg/xiaomi/miss/cs2/remote_test.go
+new file mode 100644
+index 0000000..13b7670
+--- /dev/null
++++ b/pkg/xiaomi/miss/cs2/remote_test.go
+@@ -0,0 +1,595 @@
++package cs2
++
++import (
++	"bytes"
++	"encoding/binary"
++	"errors"
++	"math/rand"
++	"net"
++	"net/netip"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++const testUID = "MULTIV-000123-TESTS"
++
++// fakeNet stands in for everything between the app and a camera on another network:
++// three P2P servers, relays, and the camera behind its router.
++type fakeNet struct {
++	id      deviceID
++	servers []*net.UDPConn
++	relays  []*net.UDPConn
++	camera  *net.UDPConn
++
++	status     int8 // the servers' answer to a P2P request
++	refusing   int  // this many servers do not know the camera
++	noDirect   bool // the routers do not let a direct path through
++	silent     bool // the servers do not answer at all
++	deadRelays int  // the first relays answer, but the camera never gets there
++	loss       int  // percent of the camera's media packets lost on the way
++
++	mu       sync.Mutex
++	seen     []seenPacket
++	opened   map[netip.AddrPort]bool // addresses the camera has sent to
++	peer     netip.AddrPort          // the app or the relay, once connected
++	seq      uint16
++	unacked  map[uint16][]byte
++	commands [][]byte
++	closed   int
++	marks    uint32
++}
++
++type seenPacket struct {
++	to   string // server, relay, relay port, camera
++	msg  byte
++	body []byte
++}
++
++func newFakeNet(t *testing.T, port int) *fakeNet {
++	t.Helper()
++
++	f := &fakeNet{opened: map[netip.AddrPort]bool{}, unacked: map[uint16][]byte{}, marks: 0x1000}
++	var err error
++	if f.id, err = parseID(testUID); err != nil {
++		t.Fatal(err)
++	}
++
++	listen := func(ip string, port int) *net.UDPConn {
++		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip), Port: port})
++		if err != nil {
++			t.Skip("can't listen: ", err)
++		}
++		t.Cleanup(func() { _ = conn.Close() })
++		return conn
++	}
++	for _, ip := range []string{"127.0.0.1", "127.0.0.2", "127.0.0.3"} {
++		f.servers = append(f.servers, listen(ip, port))
++	}
++	for _, ip := range []string{"127.0.0.11", "127.0.0.12"} {
++		f.relays = append(f.relays, listen(ip, 0))
++	}
++	f.camera = listen("127.0.0.21", 0)
++
++	return f
++}
++
++// start is separate from the constructor so that a test can set the options first.
++func (f *fakeNet) start(t *testing.T) *fakeNet {
++	for _, conn := range f.servers {
++		go f.loop(conn, "server", f.serveServer)
++	}
++	for i, conn := range f.relays {
++		go f.loop(conn, "relay", func(conn *net.UDPConn, msg byte, body []byte, from netip.AddrPort) {
++			f.serveRelay(t, i, conn, msg, from)
++		})
++	}
++	go f.loop(f.camera, "camera", f.serveCamera)
++	return f
++}
++
++type serveFunc func(conn *net.UDPConn, msg byte, body []byte, from netip.AddrPort)
++
++func (f *fakeNet) loop(conn *net.UDPConn, name string, serve serveFunc) {
++	buf := make([]byte, 2000)
++	for {
++		n, from, err := conn.ReadFromUDPAddrPort(buf)
++		if err != nil {
++			return
++		}
++		if n < 4 || buf[0] != magic || int(binary.BigEndian.Uint16(buf[2:])) != n-4 {
++			continue
++		}
++		msg, body := buf[1], bytes.Clone(buf[4:n])
++		if from != addrPort(f.camera) {
++			f.mu.Lock()
++			f.seen = append(f.seen, seenPacket{name, msg, body})
++			f.mu.Unlock()
++		}
++		serve(conn, msg, body, from)
++	}
++}
++
++func addrPort(conn *net.UDPConn) netip.AddrPort {
++	return conn.LocalAddr().(*net.UDPAddr).AddrPort()
++}
++
++func write(conn *net.UDPConn, to netip.AddrPort, msg byte, body []byte) {
++	b := append([]byte{magic, msg, byte(len(body) >> 8), byte(len(body))}, body...)
++	_, _ = conn.WriteToUDPAddrPort(b, to)
++}
++
++func (f *fakeNet) serveServer(conn *net.UDPConn, msg byte, body []byte, from netip.AddrPort) {
++	if f.silent {
++		return
++	}
++	switch msg {
++	case msgHello:
++		write(conn, from, 0x01, appendAddr(nil, from))
++	case msgP2PReq:
++		if !f.id.match(body) {
++			write(conn, from, msgP2PReqAck, []byte{0xFF, 0, 0, 0})
++			return
++		}
++		if slices.Index(f.servers, conn) < f.refusing {
++			write(conn, from, msgP2PReqAck, []byte{0xFF, 0, 0, 0})
++			return
++		}
++		write(conn, from, msgP2PReqAck, []byte{byte(f.status), 0, 0, 0})
++		if f.status == 0 {
++			write(conn, from, msgPunchTo, appendAddr(nil, addrPort(f.camera)))
++			write(conn, addrPort(f.camera), msgPunchTo, appendAddr(nil, from))
++		}
++	case msgListReq:
++		if f.id.match(body) {
++			res := []byte{byte(len(f.relays)), 0, 0, 0}
++			for _, relay := range f.relays {
++				res = appendAddr(res, addrPort(relay))
++			}
++			write(conn, from, msgListReqAck, res)
++		}
++	case msgRlyReq:
++		if f.id.match(body) && len(body) == 40 {
++			write(conn, from, msgRlyReqAck, []byte{0, 0, 0, 0})
++			write(conn, from, msgRlyTo, body[20:40])
++			write(conn, addrPort(f.camera), msgRlyTo, body[20:40])
++		}
++	}
++}
++
++// serveRelay opens a new port per session. The first packet of each side with the
++// right mark joins it to the session, the rest is passed on unchanged.
++func (f *fakeNet) serveRelay(t *testing.T, i int, conn *net.UDPConn, msg byte, from netip.AddrPort) {
++	switch msg {
++	case msgRlyHello:
++		time.Sleep(time.Duration(i) * 5 * time.Millisecond) // the first one is the nearest
++		write(conn, from, msgRlyHelloAck, nil)
++	case msgRlyPort:
++		port, err := net.ListenUDP("udp4", &net.UDPAddr{IP: conn.LocalAddr().(*net.UDPAddr).IP})
++		if err != nil {
++			return
++		}
++		t.Cleanup(func() { _ = port.Close() })
++
++		f.mu.Lock()
++		f.marks++
++		mark := f.marks
++		f.mu.Unlock()
++
++		res := binary.BigEndian.AppendUint32(nil, mark)
++		res = binary.BigEndian.AppendUint16(res, addrPort(port).Port())
++		write(conn, from, msgRlyPortAck, append(res, 0, 0))
++
++		go f.serveRelayPort(port, mark, i < f.deadRelays)
++	}
++}
++
++func (f *fakeNet) serveRelayPort(port *net.UDPConn, mark uint32, dead bool) {
++	var app, camera netip.AddrPort
++	buf := make([]byte, 2000)
++	for {
++		n, from, err := port.ReadFromUDPAddrPort(buf)
++		if err != nil {
++			return
++		}
++		if from != addrPort(f.camera) && buf[1] < msgDrw {
++			f.mu.Lock()
++			f.seen = append(f.seen, seenPacket{"relay port", buf[1], bytes.Clone(buf[4:n])})
++			f.mu.Unlock()
++		}
++		switch {
++		case buf[1] == msgRlyPkt:
++			body := buf[4:n]
++			if dead || len(body) != 28 || binary.BigEndian.Uint32(body) != mark || !f.id.match(body[4:]) {
++				continue
++			}
++			if body[24] == 1 {
++				camera = from
++			} else {
++				app = from
++			}
++			if app.IsValid() && camera.IsValid() {
++				write(port, app, msgRlyRdy, f.id[:])
++				write(port, camera, msgRlyRdy, f.id[:])
++			}
++		case from == app && camera.IsValid():
++			_, _ = port.WriteToUDPAddrPort(buf[:n], camera)
++		case from == camera && app.IsValid():
++			_, _ = port.WriteToUDPAddrPort(buf[:n], app)
++		}
++	}
++}
++
++func (f *fakeNet) serveCamera(conn *net.UDPConn, msg byte, body []byte, from netip.AddrPort) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++
++	switch msg {
++	case msgPunchTo:
++		if addr, ok := readAddr(body); ok && !f.noDirect {
++			f.opened[addr] = true
++			write(conn, addr, msgPunchPkt, f.id[:])
++		}
++	case msgPunchPkt:
++		// the router lets in only those the camera has written to
++		if f.opened[from] && f.id.match(body) && !f.peer.IsValid() {
++			f.peer = from
++			for range 4 {
++				write(conn, from, msgP2PRdyUDP, f.id[:])
++			}
++		}
++	case msgRlyTo:
++		if addr, ok := readAddr(body); ok {
++			pkt := append(bytes.Clone(body[16:20]), f.id[:]...)
++			write(conn, addr, msgRlyPkt, append(pkt, 1, 0, 0, 0))
++		}
++	case msgRlyRdy:
++		if !f.peer.IsValid() {
++			f.peer = from
++		}
++	case msgPing:
++		write(conn, from, msgPong, nil)
++	case msgClose:
++		if from == f.peer {
++			f.closed++
++			f.peer = netip.AddrPort{}
++		}
++	case msgDrwAck:
++		if from == f.peer {
++			for i := 0; i < int(binary.BigEndian.Uint16(body[2:])); i++ {
++				delete(f.unacked, binary.BigEndian.Uint16(body[4+2*i:]))
++			}
++		}
++	case msgDrw:
++		if from == f.peer {
++			write(conn, from, msgDrwAck, []byte{magicDrw, body[1], 0, 1, body[2], body[3]})
++			f.commands = append(f.commands, body[4:])
++		}
++	}
++}
++
++// stream sends one media packet of the camera and repeats what was not confirmed,
++// like the real one. Some packets get lost, neighbours change places.
++func (f *fakeNet) stream(payload []byte) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++
++	data := binary.BigEndian.AppendUint32(nil, uint32(len(payload)))
++	data = append(data, payload...)
++	for len(data) != 0 {
++		n := min(len(data), 1024)
++		body := []byte{magicDrw, 2, byte(f.seq >> 8), byte(f.seq)}
++		f.unacked[f.seq] = append(body, data[:n]...)
++		f.seq++
++		data = data[n:]
++	}
++	f.flush()
++}
++
++func (f *fakeNet) flush() { // map order is random, so packets also change places
++	for _, body := range f.unacked {
++		if rand.Intn(100) >= f.loss {
++			write(f.camera, f.peer, msgDrw, body)
++		}
++	}
++}
++
++func (f *fakeNet) servers3() (addrs []netip.AddrPort) {
++	for _, conn := range f.servers {
++		addrs = append(addrs, addrPort(conn))
++	}
++	return
++}
++
++func (f *fakeNet) count(to string, msg byte) (n int) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	for _, p := range f.seen {
++		if p.to == to && p.msg == msg {
++			n++
++		}
++	}
++	return
++}
++
++// talk checks a whole session: a command, media in both sizes and order, goodbye.
++func (f *fakeNet) talk(t *testing.T, c *Conn) {
++	t.Helper()
++
++	if err := c.WriteCommand(0x100, []byte("hello camera")); err != nil {
++		t.Fatal("command: ", err)
++	}
++	f.mu.Lock()
++	if len(f.commands) != 1 || !bytes.HasSuffix(f.commands[0], []byte("hello camera")) {
++		t.Errorf("the camera got %q", f.commands)
++	}
++	f.mu.Unlock()
++
++	const frames = 60
++	go func() {
++		for i := range frames {
++			payload := bytes.Repeat([]byte{byte(i)}, hdrSize+3000+i)
++			f.stream(payload)
++			time.Sleep(time.Millisecond)
++		}
++		for range 200 { // repeat the lost ones
++			f.mu.Lock()
++			left := len(f.unacked)
++			f.flush()
++			f.mu.Unlock()
++			if left == 0 {
++				return
++			}
++			time.Sleep(5 * time.Millisecond)
++		}
++	}()
++
++	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	for i := range frames {
++		hdr, payload, err := c.ReadPacket()
++		if err != nil {
++			t.Fatalf("frame %d: %v", i, err)
++		}
++		if len(hdr) != hdrSize || len(payload) != 3000+i || payload[0] != byte(i) || payload[len(payload)-1] != byte(i) {
++			t.Fatalf("frame %d: %d bytes of %d", i, len(payload), payload[0])
++		}
++	}
++
++	if err := c.Close(); err != nil {
++		t.Error(err)
++	}
++	for deadline := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
++		f.mu.Lock()
++		closed := f.closed
++		f.mu.Unlock()
++		if closed != 0 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("the camera was not told that the session is over")
++		}
++	}
++}
++
++func TestRemoteDirect(t *testing.T) {
++	f := newFakeNet(t, 0)
++	f.loss, f.refusing = 5, 1 // one server that has not heard of the camera is no reason to stop
++	f.start(t)
++
++	conn, err := dialServers(f.id, f.servers3(), remoteTimeout)
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := newConn(conn)
++	if c.Protocol() != "cs2+p2p" || c.RemoteAddr().String() != addrPort(f.camera).String() {
++		t.Error(c.Protocol(), c.RemoteAddr())
++	}
++	f.talk(t, c)
++
++	if n := f.count("relay", msgRlyHello); n != 0 {
++		t.Errorf("a direct path was open, but %d packets went to relays", n)
++	}
++}
++
++func TestRemoteRelay(t *testing.T) {
++	f := newFakeNet(t, 0)
++	f.noDirect, f.loss = true, 5
++	f.start(t)
++
++	conn, err := dialServers(f.id, f.servers3(), remoteTimeout)
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := newConn(conn)
++	if ip := c.RemoteAddr().(*net.UDPAddr).IP.String(); c.Protocol() != "cs2+relay" || ip != "127.0.0.11" {
++		t.Error(c.Protocol(), ip)
++	}
++	f.talk(t, c)
++}
++
++// A relay that greets but never connects must not be tried forever.
++func TestRemoteSecondRelay(t *testing.T) {
++	f := newFakeNet(t, 0)
++	f.noDirect, f.deadRelays = true, 1
++	f.start(t)
++
++	conn, err := dialServers(f.id, f.servers3(), remoteTimeout)
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := newConn(conn)
++	if ip := c.RemoteAddr().(*net.UDPAddr).IP.String(); ip != "127.0.0.12" {
++		t.Error(ip)
++	}
++	f.talk(t, c)
++}
++
++func TestRemoteErrors(t *testing.T) {
++	for name, test := range map[string]struct {
++		set  func(f *fakeNet)
++		want error
++		took time.Duration
++	}{
++		"offline":   {func(f *fakeNet) { f.status = -2 }, ErrOffline, refusedTimeout},
++		"unknown":   {func(f *fakeNet) { f.status = -1 }, ErrUnknownID, refusedTimeout},
++		"no answer": {func(f *fakeNet) { f.silent = true }, ErrNoServers, 6 * time.Second},
++		"no path":   {func(f *fakeNet) { f.noDirect, f.deadRelays = true, 2 }, ErrNoPath, 6 * time.Second},
++	} {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			f := newFakeNet(t, 0)
++			test.set(f)
++			f.start(t)
++			start := time.Now()
++			conn, err := dialServers(f.id, f.servers3(), 6*time.Second)
++			if conn != nil || !errors.Is(err, test.want) {
++				t.Errorf("got %v, want %v", err, test.want)
++			}
++			if d := time.Since(start); d < test.took || d > test.took+time.Second {
++				t.Errorf("took %v, want %v", d, test.took)
++			}
++		})
++	}
++}
++
++// A camera with too many viewers says goodbye. That must end the session at once.
++func TestRemoteClosedByCamera(t *testing.T) {
++	f := newFakeNet(t, 0).start(t)
++	conn, err := dialServers(f.id, f.servers3(), remoteTimeout)
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := newConn(conn)
++	defer c.Close()
++
++	time.AfterFunc(50*time.Millisecond, func() {
++		f.mu.Lock()
++		defer f.mu.Unlock()
++		write(f.camera, f.peer, msgClose, nil)
++	})
++	start := time.Now()
++	if _, _, err = c.ReadCommand(); !errors.Is(err, errClosed) || time.Since(start) > time.Second {
++		t.Errorf("%v after %v", err, time.Since(start))
++	}
++}
++
++// The whole way from what the cloud returns to a session, with a camera that is not
++// on this network.
++func TestDialRemote(t *testing.T) {
++	f := newFakeNet(t, serverPort).start(t)
++
++	start := time.Now()
++	c, err := DialRemote("127.0.0.99", "", testUID, encodeServers("127.0.0.1,127.0.0.2,127.0.0.3,"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if d := time.Since(start); d > 2*time.Second {
++		t.Errorf("connecting took %v", d)
++	}
++	f.talk(t, c)
++}
++
++// On the local network the servers must not be involved at all, and another camera
++// with the same address must not be taken for the right one.
++func TestDialRemoteLocal(t *testing.T) {
++	for _, other := range []bool{false, true} {
++		f := newFakeNet(t, serverPort)
++		f.start(t)
++
++		lan, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 31)})
++		if err != nil {
++			t.Skip(err)
++		}
++		id := f.id
++		if other {
++			id, _ = parseID("MULTIV-000999-TESTS")
++		}
++		go func() {
++			buf := make([]byte, 100)
++			for {
++				_, from, err := lan.ReadFromUDPAddrPort(buf)
++				if err != nil {
++					return
++				}
++				if buf[1] == msgLanSearch {
++					write(lan, from, msgPunchPkt, id[:])
++				} else if buf[1] == msgPunchPkt {
++					write(lan, from, msgP2PRdyUDP, id[:])
++				}
++			}
++		}()
++
++		c, err := DialRemote(addrPort(lan).String(), "", testUID, encodeServers("127.0.0.1,127.0.0.2,127.0.0.3,"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if want := map[bool]string{false: "cs2+udp", true: "cs2+p2p"}[other]; c.Protocol() != want {
++			t.Errorf("other camera %v: %s", other, c.Protocol())
++		}
++		if n := f.count("server", msgHello); !other && n != 0 {
++			t.Errorf("%d packets to the servers for a local camera", n)
++		}
++		_ = c.Close()
++		_ = lan.Close()
++		for _, conn := range append(f.servers, append(f.relays, f.camera)...) {
++			_ = conn.Close()
++		}
++	}
++}
++
++func encodeServers(text string) string {
++	var sb strings.Builder
++	sum := byte(0x39)
++	for i := range len(text) {
++		b := text[i] ^ serversKey[i%len(serversKey)] ^ sum
++		sum ^= text[i]
++		sb.WriteByte('A' + b>>4)
++		sb.WriteByte('A' + b&15)
++	}
++	return sb.String()
++}
++
++func TestDecodeServers(t *testing.T) {
++	long := "server-one.example.com,server-two.example.com,192.0.2.33,"
++	hosts, err := decodeServers(encodeServers(long))
++	if err != nil || strings.Join(hosts, ",")+"," != long {
++		t.Error(hosts, err)
++	}
++	for _, s := range []string{"", "A", "ABCDEFGH", "zz", encodeServers(","), encodeServers("host,") + ":key"} {
++		if hosts, err = decodeServers(s); err == nil {
++			t.Errorf("%q: %q", s, hosts)
++		}
++	}
++}
++
++func TestParseID(t *testing.T) {
++	want := deviceID{'A', 'B', 'C', 'D', 'E', 'F', 0, 0, 0, 1, 0xE2, 0x40, 'G', 'H', 'I', 'J', 'K'}
++	for _, s := range []string{"ABCDEF-123456-GHIJK", "ABCDEF123456GHIJK", "abcdef-123456-ghijk"} {
++		if id, err := parseID(s); err != nil || id != want {
++			t.Errorf("%s: %x %v", s, id, err)
++		}
++	}
++	for _, s := range []string{"", "ABC", "123456", "ABCDEFGH-123456-IJKLM", "ABC-12X34-DEF", "ABC-99999999999-DEF", "ABC-123-"} {
++		if id, err := parseID(s); err == nil {
++			t.Errorf("%s: %x", s, id)
++		}
++	}
++}
++
++func TestAddr(t *testing.T) {
++	addr := netip.MustParseAddrPort("192.0.2.33:32108")
++	b := appendAddr(nil, addr)
++	if !bytes.Equal(b, []byte{0, 2, 0x6C, 0x7D, 33, 2, 0, 192, 0, 0, 0, 0, 0, 0, 0, 0}) {
++		t.Errorf("%x", b)
++	}
++	if got, ok := readAddr(b); !ok || got != addr {
++		t.Error(got, ok)
++	}
++	for _, s := range []string{"0.0.0.0:1", "255.255.255.255:1", "192.0.2.33:0", "224.0.0.1:1"} {
++		if got, ok := readAddr(appendAddr(nil, netip.MustParseAddrPort(s))); ok {
++			t.Error(got)
++		}
++	}
++}
+diff --git a/pkg/xiaomi/miss/remote_test.go b/pkg/xiaomi/miss/remote_test.go
+new file mode 100644
+index 0000000..24648d8
+--- /dev/null
++++ b/pkg/xiaomi/miss/remote_test.go
+@@ -0,0 +1,91 @@
++package miss
++
++import (
++	"encoding/binary"
++	"encoding/hex"
++	"net"
++	"net/netip"
++	"net/url"
++	"strings"
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
++)
++
++// The camera's address in the cloud belongs to another network. The client has to
++// find it with the P2P ID and the server list, and then log in as usual.
++func TestClientOverInternet(t *testing.T) {
++	// one socket plays both the server and the camera
++	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 32100})
++	if err != nil {
++		t.Skip(err)
++	}
++	defer conn.Close()
++
++	login := make(chan string, 1)
++	go func() {
++		buf := make([]byte, 1500)
++		for {
++			n, from, err := conn.ReadFromUDPAddrPort(buf)
++			if err != nil {
++				return
++			}
++			send := func(msg byte, body []byte) {
++				_, _ = conn.WriteToUDPAddrPort(append([]byte{0xF1, msg, 0, byte(len(body))}, body...), from)
++			}
++			switch buf[1] {
++			case 0x20: // where is this camera? → here
++				send(0x21, []byte{0, 0, 0, 0})
++				self := conn.LocalAddr().(*net.UDPAddr).AddrPort()
++				send(0x40, []byte{0, 2, byte(self.Port()), byte(self.Port() >> 8), 1, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0, 0})
++			case 0x41: // punch → ready
++				send(0x42, buf[4:n])
++			case 0xD0:
++				send(0xD1, []byte{0xD1, buf[5], 0, 1, buf[6], buf[7]})
++				select {
++				case login <- string(buf[16:n]):
++				default:
++				}
++				res := append([]byte{0, 0, 1, 1}, `{"result":"success"}`...)
++				body := []byte{0xD1, 0, 0, 0}
++				send(0xD0, append(binary.BigEndian.AppendUint32(body, uint32(len(res))), res...))
++			}
++		}
++	}()
++
++	device, _, _ := crypto.GenerateKey()
++	public, private, _ := crypto.GenerateKey()
++	query := url.Values{
++		"model": {ModelC300EU}, "vendor": {"cs2"}, "sign": {"signed"},
++		"device_public": {hex.EncodeToString(device)},
++		"client_public": {hex.EncodeToString(public)}, "client_private": {hex.EncodeToString(private)},
++		"uid": {"MULTIV-000123-TESTS"}, "servers": {encodeServers("127.0.0.1,")},
++	}
++
++	client, err := NewClient("xiaomi://127.0.0.99?" + query.Encode())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++
++	if s := <-login; !strings.Contains(s, `"sign":"signed"`) {
++		t.Error(s)
++	}
++	if client.Protocol() != "cs2+p2p" || netip.MustParseAddrPort(client.RemoteAddr().String()).Port() != 32100 {
++		t.Error(client.Protocol(), client.RemoteAddr())
++	}
++}
++
++// encodeServers writes a host list the way the cloud does.
++func encodeServers(text string) string {
++	key, _ := hex.DecodeString("4959433db5bf6da347534f6165e371e9677f")
++	var s strings.Builder
++	sum := byte(0x39)
++	for i := range len(text) {
++		b := text[i] ^ key[i] ^ sum
++		sum ^= text[i]
++		s.WriteByte('A' + b>>4)
++		s.WriteByte('A' + b&15)
++	}
++	return s.String()
++}
+-- 
+2.43.0
+

@@ -1,0 +1,5 @@
+# your Xiaomi login token lives here: never commit it
+data/
+/engine/src/
+*.exe
+node_modules/

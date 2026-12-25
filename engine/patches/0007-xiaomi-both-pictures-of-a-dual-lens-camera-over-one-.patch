@@ -1,0 +1,1169 @@
+From a166be09a677d916823726702841bc08617ff5c2 Mon Sep 17 00:00:00 2001
+From: multiview <multiview@localhost>
+Date: Fri, 25 Dec 2026 16:33:12 +0800
+Subject: [PATCH 7/8] xiaomi: both pictures of a dual-lens camera over one
+ connection
+
+---
+ internal/xiaomi/xiaomi.go       |  17 +
+ pkg/xiaomi/miss/client.go       |  39 ++-
+ pkg/xiaomi/miss/fakecam_test.go |  44 ++-
+ pkg/xiaomi/miss/producer.go     |  87 +++++-
+ pkg/xiaomi/miss/shared.go       | 533 ++++++++++++++++++++++++++++++++
+ pkg/xiaomi/miss/shared_test.go  | 219 +++++++++++++
+ 6 files changed, 909 insertions(+), 30 deletions(-)
+ create mode 100644 pkg/xiaomi/miss/shared.go
+ create mode 100644 pkg/xiaomi/miss/shared_test.go
+
+diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
+index 91062fa..7b8b5b9 100644
+--- a/internal/xiaomi/xiaomi.go
++++ b/internal/xiaomi/xiaomi.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/xiaomi"
+ 	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
++	"github.com/AlexxIT/go2rtc/pkg/xiaomi/miss"
+ 	"github.com/rs/zerolog"
+ )
+ 
+@@ -37,6 +38,22 @@ func Init() {
+ 			return nil, err
+ 		}
+ 
++		// Both pictures of a dual-lens camera can go over one connection.
++		if query := u.Query(); u.User != nil && query.Get("lenses") == "2" {
++			prod, err := miss.DialLens(
++				u.User.Username()+"/"+query.Get("did"),
++				query.Get("channel"), query.Get("subtype"), query.Get("audio"),
++				func() (string, error) {
++					u := *u
++					return getCameraURL(&u)
++				},
++			)
++			if !errors.Is(err, miss.ErrSeparate) {
++				return prod, err
++			}
++			log.Debug().Msg("[xiaomi] one connection per lens")
++		}
++
+ 		if u.User != nil {
+ 			rawURL, err = getCameraURL(u)
+ 			if err != nil {
+diff --git a/pkg/xiaomi/miss/client.go b/pkg/xiaomi/miss/client.go
+index 08da9a6..d851fa6 100644
+--- a/pkg/xiaomi/miss/client.go
++++ b/pkg/xiaomi/miss/client.go
+@@ -189,6 +189,20 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
+ 		)
+ 	}
+ 
++	quality = c.videoQuality(quality)
++
++	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
++	switch channel {
++	case "", "0":
++		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, quality, audio)
++	default:
++		data = fmt.Appendf(data, `{"videoquality":-1,"videoquality2":%s,"enableaudio":%s}`, quality, audio)
++	}
++	return c.WriteCommand(data)
++}
++
++// videoQuality returns the number a camera wants for a quality name.
++func (c *Client) videoQuality(quality string) string {
+ 	// 0 - auto, 1 - sd, 2 - hd, default - hd
+ 	switch quality {
+ 	case "", "hd":
+@@ -197,23 +211,23 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
+ 		// Different models require different default quality settings.
+ 		switch c.model {
+ 		case ModelC200, ModelC300, ModelC300EU, ModelC300v2:
+-			quality = "3"
+-		default:
+-			quality = "2"
++			return "3"
+ 		}
++		return "2"
+ 	case "sd":
+-		quality = "1"
++		return "1"
+ 	case "auto":
+-		quality = "0"
++		return "0"
+ 	}
++	return quality
++}
+ 
++// StartLenses asks for both pictures of a dual-lens camera at once. It can be sent
++// again while they are running, with other qualities.
++func (c *Client) StartLenses(first, second, audio string) error {
+ 	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
+-	switch channel {
+-	case "", "0":
+-		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, quality, audio)
+-	default:
+-		data = fmt.Appendf(data, `{"videoquality":-1,"videoquality2":%s,"enableaudio":%s}`, quality, audio)
+-	}
++	data = fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`,
++		c.videoQuality(first), c.videoQuality(second), audio)
+ 	return c.WriteCommand(data)
+ }
+ 
+@@ -275,6 +289,7 @@ func (c *Client) ReadPacket() (*Packet, error) {
+ 		CodecID:  binary.LittleEndian.Uint32(hdr[4:]),
+ 		Sequence: binary.LittleEndian.Uint32(hdr[8:]),
+ 		Flags:    binary.LittleEndian.Uint32(hdr[12:]),
++		Time:     binary.LittleEndian.Uint32(hdr[24:]),
+ 		Payload:  payload,
+ 	}
+ 
+@@ -314,7 +329,7 @@ type Packet struct {
+ 	Sequence  uint32
+ 	Flags     uint32
+ 	Timestamp uint64 // msec
+-	//TimestampS uint32
++	Time      uint32 // clock time in sec, not set by every model
+ 	//Reserved uint32
+ 	Payload []byte
+ }
+diff --git a/pkg/xiaomi/miss/fakecam_test.go b/pkg/xiaomi/miss/fakecam_test.go
+index a8a6614..0d90ab1 100644
+--- a/pkg/xiaomi/miss/fakecam_test.go
++++ b/pkg/xiaomi/miss/fakecam_test.go
+@@ -6,10 +6,12 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
++	"maps"
+ 	"net"
+ 	"net/url"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -30,6 +32,10 @@ type fakeCamera struct {
+ 	sessions int
+ 	most     int // most sessions open at once
+ 	motor    []int
++	starts   []string // requests for video
++
++	onlyOne bool // never sends two pictures over one connection
++	hangsUp bool // ends the connection when it is asked for two
+ }
+ 
+ var lensTag = [2]uint32{0x000E, 0x014E}
+@@ -125,6 +131,8 @@ func (cam *fakeCamera) serve(conn net.Conn) {
+ 	}
+ 
+ 	var key []byte
++	var quality [2]atomic.Int32
++	running := 0
+ 	stop := make(chan struct{})
+ 	var once sync.Once
+ 	end := func() {
+@@ -172,9 +180,20 @@ func (cam *fakeCamera) serve(conn net.Conn) {
+ 			key, _ = crypto.CalcSharedKey(req.Public, hex.EncodeToString(cam.private))
+ 			send(0, append([]byte{0, 0, 1, 1}, `{"result":"success"}`...))
+ 		case cmdVideoStart:
++			cam.mu.Lock()
++			cam.starts = append(cam.starts, string(body))
++			cam.mu.Unlock()
++			both := req.Quality != nil && *req.Quality >= 0 && req.Quality2 != nil && *req.Quality2 >= 0
++			if both && cam.hangsUp {
++				return
++			}
+ 			for lens, q := range []*int{req.Quality, req.Quality2} {
+-				if q != nil && *q >= 0 {
+-					go cam.video(lens, key, send, stop)
++				if q == nil || *q < 0 || both && cam.onlyOne && lens != running {
++					continue
++				}
++				if quality[lens].Swap(int32(*q)) == 0 {
++					running = lens
++					go cam.video(lens, &quality[lens], key, send, stop)
+ 				}
+ 			}
+ 		case cmdVideoStop:
+@@ -192,16 +211,20 @@ func (cam *fakeCamera) serve(conn net.Conn) {
+ 	}
+ }
+ 
+-func (cam *fakeCamera) video(lens int, key []byte, send func(byte, []byte), stop chan struct{}) {
++func (cam *fakeCamera) video(lens int, quality *atomic.Int32, key []byte, send func(byte, []byte), stop chan struct{}) {
+ 	ticker := time.NewTicker(5 * time.Millisecond)
+ 	defer ticker.Stop()
+ 
++	var q int32
+ 	for seq := uint32(0); ; seq++ {
+-		name := fmt.Sprintf("lens%d", lens+1)
++		if seq%25 == 0 {
++			q = quality.Load() // a new quality begins with a keyframe
++		}
++		name := fmt.Sprintf("lens%d q%d", lens+1, q)
+ 		frame := "\x00\x00\x00\x01\x02\x01" + name
+ 		if seq%25 == 0 { // VPS, SPS, PPS, IDR
+-			frame = "\x00\x00\x00\x01\x40\x01vps\x00\x00\x00\x01\x42\x01sps\x00\x00\x00\x01\x44\x01pps\x00\x00\x00\x01\x26\x01" +
+-				name + strings.Repeat("x", 3000)
++			frame = "\x00\x00\x00\x01\x40\x01vps\x00\x00\x00\x01\x42\x01" + fmt.Sprintf("sps%d", q) +
++				"\x00\x00\x00\x01\x44\x01pps\x00\x00\x00\x01\x26\x01" + name + strings.Repeat("x", 3000)
+ 		}
+ 		payload, _ := crypto.Encode([]byte(frame), key)
+ 		hdr := make([]byte, hdrSize)
+@@ -243,6 +266,11 @@ func play(t *testing.T, rawURL string) (*Producer, func() map[string]int) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
++	return watch(t, prod)
++}
++
++func watch(t *testing.T, prod core.Producer) (*Producer, func() map[string]int) {
++	t.Helper()
+ 	p := prod.(*Producer)
+ 	track, err := p.GetTrack(p.Medias[0], p.Medias[0].Codecs[0])
+ 	if err != nil {
+@@ -253,7 +281,7 @@ func play(t *testing.T, rawURL string) (*Producer, func() map[string]int) {
+ 	seen := map[string]int{}
+ 	sender := core.NewSender(p.Medias[0], track.Codec)
+ 	sender.Handler = func(pkt *rtp.Packet) {
+-		for _, name := range []string{"lens1", "lens2"} {
++		for _, name := range []string{"lens1", "lens2", "q1", "q3"} {
+ 			if strings.Contains(string(pkt.Payload), name) {
+ 				mu.Lock()
+ 				seen[name]++
+@@ -267,7 +295,7 @@ func play(t *testing.T, rawURL string) (*Producer, func() map[string]int) {
+ 	return p, func() map[string]int {
+ 		mu.Lock()
+ 		defer mu.Unlock()
+-		return map[string]int{"lens1": seen["lens1"], "lens2": seen["lens2"]}
++		return maps.Clone(seen)
+ 	}
+ }
+ 
+diff --git a/pkg/xiaomi/miss/producer.go b/pkg/xiaomi/miss/producer.go
+index d8683dd..64cfe8c 100644
+--- a/pkg/xiaomi/miss/producer.go
++++ b/pkg/xiaomi/miss/producer.go
+@@ -2,6 +2,7 @@ package miss
+ 
+ import (
+ 	"fmt"
++	"net"
+ 	"net/url"
+ 	"time"
+ 
+@@ -12,9 +13,32 @@ import (
+ 	"github.com/pion/rtp"
+ )
+ 
++// session is what a Producer needs from a camera: a connection of its own (Client),
++// or its share of a connection that other producers use too.
++type session interface {
++	ReadPacket() (*Packet, error)
++	SetDeadline(t time.Time) error
++	StopMedia() error
++	Close() error
++
++	Motor(operation int) error
++	StartSpeaker() error
++	SpeakerCodec() uint32
++	WriteAudio(codecID uint32, payload []byte) error
++
++	Protocol() string
++	Version() string
++	RemoteAddr() net.Addr
++}
++
+ type Producer struct {
+ 	core.Connection
+-	client *Client
++	client session
++
++	// What probe has read, from the first keyframe on. Sending it first saves the
++	// wait for the next keyframe, which can be seconds away.
++	probed   []*Packet
++	probedAt time.Time
+ }
+ 
+ func Dial(rawURL string) (core.Producer, error) {
+@@ -32,11 +56,26 @@ func Dial(rawURL string) (core.Producer, error) {
+ 		return nil, err
+ 	}
+ 
+-	medias, err := probe(client, query.Get("audio") != "0")
++	prod, err := newProducer(client, probeOptions{audio: query.Get("audio") != "0", timeout: 15 * time.Second})
+ 	if err != nil {
+ 		_ = client.Close()
+ 		return nil, err
+ 	}
++	return prod, nil
++}
++
++type probeOptions struct {
++	audio    bool          // wait for audio
++	patience time.Duration // then go on without audio, 0 - audio is a must
++	timeout  time.Duration
++}
++
++// newProducer finds out what the camera sends. The session stays open on an error.
++func newProducer(client session, options probeOptions) (*Producer, error) {
++	medias, packets, err := probe(client, options)
++	if err != nil {
++		return nil, err
++	}
+ 
+ 	return &Producer{
+ 		Connection: core.Connection{
+@@ -48,14 +87,18 @@ func Dial(rawURL string) (core.Producer, error) {
+ 			Medias:     medias,
+ 			Transport:  client,
+ 		},
+-		client: client,
++		client:   client,
++		probed:   packets,
++		probedAt: time.Now(),
+ 	}, nil
+ }
+ 
+-func probe(client *Client, audio bool) ([]*core.Media, error) {
+-	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
++func probe(client session, options probeOptions) ([]*core.Media, []*Packet, error) {
++	_ = client.SetDeadline(time.Now().Add(options.timeout))
+ 
+ 	var vcodec, acodec *core.Codec
++	var packets []*Packet
++	var enough time.Time
+ 
+ 	for {
+ 		pkt, err := client.ReadPacket()
+@@ -65,7 +108,7 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+ 			} else if acodec != nil {
+ 				err = fmt.Errorf("no video")
+ 			}
+-			return nil, fmt.Errorf("xiaomi: probe: %w", err)
++			return nil, nil, fmt.Errorf("xiaomi: probe: %w", err)
+ 		}
+ 
+ 		switch pkt.CodecID {
+@@ -93,7 +136,17 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+ 			}
+ 		}
+ 
+-		if vcodec != nil && (acodec != nil || !audio) {
++		if vcodec == nil {
++			continue
++		}
++		packets = append(packets, pkt)
++
++		if acodec != nil || !options.audio {
++			break
++		}
++		if enough.IsZero() {
++			enough = time.Now().Add(options.patience)
++		} else if options.patience > 0 && time.Now().After(enough) {
+ 			break
+ 		}
+ 	}
+@@ -122,7 +175,22 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
+ 		})
+ 	}
+ 
+-	return medias, nil
++	return medias, packets, nil
++}
++
++func (p *Producer) readPacket() (*Packet, error) {
++	if len(p.probed) > 0 {
++		pkt := p.probed[0]
++		p.probed = p.probed[1:]
++		// Old pictures would only delay the live ones.
++		if time.Since(p.probedAt) < 2*time.Second {
++			return pkt, nil
++		}
++		p.probed = nil
++	}
++
++	_ = p.client.SetDeadline(time.Now().Add(10 * time.Second))
++	return p.client.ReadPacket()
+ }
+ 
+ const timestamp40ms = 48000 * 0.040
+@@ -131,8 +199,7 @@ func (p *Producer) Start() error {
+ 	var audioTS uint32
+ 
+ 	for {
+-		_ = p.client.SetDeadline(time.Now().Add(10 * time.Second))
+-		pkt, err := p.client.ReadPacket()
++		pkt, err := p.readPacket()
+ 		if err != nil {
+ 			// Free the camera slot now: streams stops this producer only after
+ 			// the reconnect succeeds, and the reconnect may need that slot.
+diff --git a/pkg/xiaomi/miss/shared.go b/pkg/xiaomi/miss/shared.go
+new file mode 100644
+index 0000000..6555739
+--- /dev/null
++++ b/pkg/xiaomi/miss/shared.go
+@@ -0,0 +1,533 @@
++package miss
++
++import (
++	"bytes"
++	"errors"
++	"net"
++	"net/url"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/AlexxIT/go2rtc/pkg/h265"
++)
++
++// A dual-lens camera takes few viewers, and two connections for its two pictures
++// leave no place for the phone. This file shows both pictures over one connection.
++// The approach, and lensBits, come from lubos-hnanicek/xiaomi-camera-viewer (MIT).
++
++// ErrSeparate tells the caller to open a connection for this lens alone.
++var ErrSeparate = errors.New("miss: this camera needs one connection per lens")
++
++// lensBits of Flags>>16 tell the pictures apart. The other bits follow the quality.
++const lensBits = 0x0140
++
++var (
++	sharedLinger = 1500 * time.Millisecond // for a viewer that comes back with another quality
++	lensTimeout  = 10 * time.Second        // for the first picture of a lens
++)
++
++// DialLens opens one picture of a dual-lens camera. The key names the camera. The
++// function open returns an address with new keys, it is not called when the camera is
++// already connected. If one connection cannot serve this camera, it returns ErrSeparate.
++func DialLens(key, channel, quality, audio string, open func() (string, error)) (core.Producer, error) {
++	camerasMu.Lock()
++	cam := cameras[key]
++	if cam == nil {
++		cam = &dualCamera{}
++		cameras[key] = cam
++	}
++	camerasMu.Unlock()
++
++	lens := 0
++	if channel != "" && channel != "0" {
++		lens = 1
++	}
++
++	l, err := cam.attach(lens, quality, audio != "0", open)
++	if err != nil {
++		return nil, err
++	}
++
++	prod, err := newProducer(l, probeOptions{audio: audio != "0", timeout: lensTimeout})
++	if err != nil {
++		if cam.blame(l) {
++			err = ErrSeparate
++		}
++		_ = l.Close()
++		return nil, err
++	}
++	return prod, nil
++}
++
++var (
++	camerasMu sync.Mutex
++	cameras   = map[string]*dualCamera{}
++)
++
++// dualCamera is what stays known about a camera between connections.
++type dualCamera struct {
++	attachMu sync.Mutex // one viewer at a time, so the second one finds the connection
++	shared   *shared
++	failed   error
++	failedAt time.Time
++
++	mu       sync.Mutex
++	separate bool
++	drops    int // connections that ended right after the request for both pictures
++
++	// The first picture arrives alone, so its lens is certain. The other picture is
++	// the one with other bits.
++	known bool
++	lens  int
++	bits  uint32
++}
++
++func (cam *dualCamera) attach(lens int, quality string, audio bool, open func() (string, error)) (*lane, error) {
++	came := time.Now()
++
++	cam.attachMu.Lock()
++	defer cam.attachMu.Unlock()
++
++	cam.mu.Lock()
++	separate := cam.separate
++	cam.mu.Unlock()
++	if separate {
++		return nil, ErrSeparate
++	}
++
++	if cam.shared != nil {
++		l, err := cam.shared.attach(lens, quality, audio)
++		if err == nil {
++			return l, nil
++		}
++		cam.shared = nil // it has just ended
++	}
++
++	// The other lens has tried while this one was waiting: same camera, same answer.
++	if cam.failed != nil && came.Before(cam.failedAt) {
++		return nil, cam.failed
++	}
++
++	client, err := cam.connect(open)
++	cam.failed, cam.failedAt = err, time.Now()
++	if err != nil {
++		return nil, err
++	}
++
++	cam.shared = &shared{cam: cam, client: client, ended: make(chan struct{}), first: make(chan struct{})}
++	go cam.shared.read()
++
++	return cam.shared.attach(lens, quality, audio)
++}
++
++func (cam *dualCamera) connect(open func() (string, error)) (*Client, error) {
++	rawURL, err := open()
++	if err != nil {
++		return nil, err
++	}
++	u, err := url.Parse(rawURL)
++	if err != nil {
++		return nil, err
++	}
++	if u.Query().Get("vendor") != "cs2" {
++		return nil, ErrSeparate
++	}
++	return NewClient(rawURL)
++}
++
++// blame decides after a failed start whether sharing was the reason: the other
++// picture works and this one never came, or the camera hangs up again and again
++// when it is asked for both.
++func (cam *dualCamera) blame(l *lane) bool {
++	s := l.shared
++	s.mu.Lock()
++	alone := s.err == nil && s.seen[1-l.lens] && !s.seen[l.lens]
++	dropped := s.err != nil && !s.both.IsZero() && time.Since(s.both) < lensTimeout
++	s.mu.Unlock()
++
++	cam.mu.Lock()
++	defer cam.mu.Unlock()
++	if dropped {
++		cam.drops++
++	}
++	if alone || cam.drops >= 2 {
++		cam.separate = true
++	}
++	return cam.separate
++}
++
++// shared is one connection that carries both pictures.
++type shared struct {
++	cam    *dualCamera
++	client *Client
++	ended  chan struct{}
++
++	first     chan struct{} // closed by the first picture
++	firstOnce sync.Once
++
++	mu      sync.Mutex
++	err     error
++	lanes   []*lane
++	on      [2]bool // what the camera was asked for
++	quality [2]string
++	params  [2][]byte // of the last keyframe: they change with the quality
++	seen    [2]bool
++	both    time.Time // when both pictures were asked for
++	audio   bool
++	idle    *time.Timer
++}
++
++func (s *shared) attach(lens int, quality string, audio bool) (*lane, error) {
++	s.waitForQuality(lens, quality)
++
++	// Before the camera is asked for both pictures, it must be clear which one is which.
++	s.mu.Lock()
++	upgrade := s.on[1-lens] && !s.on[lens]
++	s.mu.Unlock()
++	if upgrade && !s.cam.lensKnown() {
++		select {
++		case <-s.first:
++		case <-s.ended:
++		case <-time.After(lensTimeout):
++		}
++	}
++
++	l := &lane{
++		shared: s, lens: lens, audio: audio,
++		packets: make(chan *Packet, 300), ended: make(chan struct{}), video: time.Now(),
++	}
++
++	send, err := s.join(l, quality)
++	if err != nil {
++		return nil, err
++	}
++	if send != nil {
++		if err = send(); err != nil {
++			_ = l.Close()
++			return nil, err
++		}
++	}
++	return l, nil
++}
++
++// join adds a viewer. It returns the request that the camera needs for it, if any.
++func (s *shared) join(l *lane, quality string) (func() error, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	if s.err != nil {
++		return nil, s.err
++	}
++	if s.idle != nil {
++		s.idle.Stop()
++		s.idle = nil
++	}
++
++	watched := s.watched(l.lens) // a second viewer must not change the picture of the first
++	s.lanes = append(s.lanes, l)
++
++	change := !watched && s.on[l.lens] && s.quality[l.lens] != quality
++	if s.on[l.lens] && !change && (s.audio || !l.audio) {
++		return nil, nil
++	}
++	if change {
++		// Pictures of the old quality are still on their way.
++		l.old, l.oldUntil = s.params[l.lens], time.Now().Add(4*time.Second)
++	}
++	if !watched {
++		s.quality[l.lens] = quality
++	}
++	s.on[l.lens] = true
++	s.audio = s.audio || l.audio
++
++	audio := "0"
++	if s.audio {
++		audio = "1"
++	}
++	first, second := s.quality[0], s.quality[1]
++	switch {
++	case s.on[0] && s.on[1]:
++		s.both = time.Now()
++		return func() error { return s.client.StartLenses(first, second, audio) }, nil
++	case s.on[1]:
++		return func() error { return s.client.StartMedia("2", second, audio) }, nil
++	}
++	return func() error { return s.client.StartMedia("", first, audio) }, nil
++}
++
++// waitForQuality gives a viewer of the same lens a moment to leave: switching between
++// HD and SD opens the new stream while the old one is being closed.
++func (s *shared) waitForQuality(lens int, quality string) {
++	for range 40 {
++		s.mu.Lock()
++		wait := s.err == nil && s.watched(lens) && s.quality[lens] != quality
++		s.mu.Unlock()
++		if !wait {
++			return
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++}
++
++func (s *shared) watched(lens int) bool {
++	for _, l := range s.lanes {
++		if l.lens == lens {
++			return true
++		}
++	}
++	return false
++}
++
++func (s *shared) read() {
++	for {
++		_ = s.client.SetDeadline(time.Now().Add(10 * time.Second))
++		pkt, err := s.client.ReadPacket()
++		if err != nil {
++			s.end(err)
++			return
++		}
++		s.route(pkt)
++	}
++}
++
++func (s *shared) route(pkt *Packet) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	switch pkt.CodecID {
++	case codecH264, codecH265:
++	default:
++		for _, l := range s.lanes {
++			if l.audio {
++				l.push(pkt)
++			}
++		}
++		return
++	}
++
++	lens := s.cam.lensOf(pkt, s.on)
++	if lens < 0 {
++		return
++	}
++	s.seen[lens] = true
++	s.firstOnce.Do(func() { close(s.first) })
++
++	params := paramSets(pkt)
++	if params != nil {
++		s.params[lens] = params
++	}
++	for _, l := range s.lanes {
++		if l.lens == lens {
++			l.pushVideo(pkt, params)
++		}
++	}
++}
++
++// paramSets returns what stands before the first slice of a keyframe, and nothing for
++// other pictures.
++func paramSets(pkt *Packet) []byte {
++	slice := func(b byte) bool { return b>>1&0x3F < 32 }
++	first := func(b byte) bool { return b>>1&0x3F == h265.NALUTypeVPS }
++	if pkt.CodecID == codecH264 {
++		slice = func(b byte) bool { return b&0x1F <= h264.NALUTypeIFrame }
++		first = func(b byte) bool { return b&0x1F == h264.NALUTypeSPS }
++	}
++
++	data := pkt.Payload
++	for i := 0; ; {
++		at := bytes.Index(data[i:], []byte{0, 0, 1})
++		if at < 0 || i+at+3 >= len(data) {
++			return nil
++		}
++		nalu := data[i+at+3]
++		if i == 0 && !first(nalu) {
++			return nil
++		}
++		if slice(nalu) {
++			return data[:i+at]
++		}
++		i += at + 3
++	}
++}
++
++func (cam *dualCamera) lensKnown() bool {
++	cam.mu.Lock()
++	defer cam.mu.Unlock()
++	return cam.known
++}
++
++// lensOf returns -1 if it is not clear yet.
++func (cam *dualCamera) lensOf(pkt *Packet, on [2]bool) int {
++	bits := pkt.Flags >> 16 & lensBits
++
++	cam.mu.Lock()
++	defer cam.mu.Unlock()
++
++	if !cam.known {
++		if on[0] == on[1] {
++			return -1
++		}
++		cam.known, cam.bits = true, bits
++		if on[1] {
++			cam.lens = 1
++		}
++	}
++	if bits == cam.bits {
++		return cam.lens
++	}
++	return 1 - cam.lens
++}
++
++func (s *shared) end(err error) {
++	s.mu.Lock()
++	if s.err != nil {
++		s.mu.Unlock()
++		return
++	}
++	s.err = err
++	lanes := s.lanes
++	s.lanes = nil
++	if s.idle != nil {
++		s.idle.Stop()
++	}
++	s.mu.Unlock()
++
++	close(s.ended)
++	for _, l := range lanes {
++		l.end(err)
++	}
++	_ = s.client.Close()
++}
++
++func (s *shared) detach(l *lane) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	for i, other := range s.lanes {
++		if other == l {
++			s.lanes = append(s.lanes[:i:i], s.lanes[i+1:]...)
++			break
++		}
++	}
++	if len(s.lanes) > 0 || s.err != nil {
++		return // the other picture stays, and this one may come back
++	}
++	if s.idle != nil {
++		s.idle.Stop()
++	}
++	s.idle = time.AfterFunc(sharedLinger, func() {
++		s.mu.Lock()
++		left := len(s.lanes) == 0 && s.err == nil
++		s.mu.Unlock()
++		if left {
++			_ = s.client.StopMedia()
++			s.end(os.ErrClosed)
++		}
++	})
++}
++
++// lane is one viewer of one lens.
++type lane struct {
++	shared *shared
++	lens   int
++	audio  bool
++
++	packets chan *Packet
++	ended   chan struct{}
++	endOnce sync.Once
++	err     error
++
++	deadline time.Time
++	video    time.Time // when the last picture was read
++
++	// used by the reader of the connection only
++	old      []byte
++	oldUntil time.Time
++	broken   bool
++}
++
++func (l *lane) push(pkt *Packet) bool {
++	select {
++	case l.packets <- pkt:
++		return true
++	default:
++		return false // a viewer that does not keep up must not hold the others back
++	}
++}
++
++func (l *lane) pushVideo(pkt *Packet, params []byte) {
++	if l.old != nil {
++		if params == nil || bytes.Equal(params, l.old) && time.Now().Before(l.oldUntil) {
++			return
++		}
++		l.old = nil
++	}
++	if l.broken && params == nil {
++		return
++	}
++	l.broken = !l.push(pkt)
++}
++
++func (l *lane) end(err error) {
++	l.endOnce.Do(func() {
++		l.err = err
++		close(l.ended)
++	})
++}
++
++func (l *lane) ReadPacket() (*Packet, error) {
++	// Sound alone does not count: it belongs to both pictures.
++	limit := l.deadline
++	if silent := l.video.Add(lensTimeout); limit.IsZero() || silent.Before(limit) {
++		limit = silent
++	}
++	left := time.Until(limit)
++	if left <= 0 {
++		return nil, os.ErrDeadlineExceeded
++	}
++	timer := time.NewTimer(left)
++	defer timer.Stop()
++
++	select {
++	case pkt := <-l.packets:
++		if pkt.CodecID == codecH264 || pkt.CodecID == codecH265 {
++			l.video = time.Now()
++		}
++		return pkt, nil
++	case <-l.ended:
++		return nil, l.err
++	case <-timer.C:
++		return nil, os.ErrDeadlineExceeded
++	}
++}
++
++func (l *lane) SetDeadline(t time.Time) error {
++	l.deadline = t
++	return nil
++}
++
++// StopMedia does nothing, the connection stops the media after its last viewer.
++func (l *lane) StopMedia() error { return nil }
++
++func (l *lane) Close() error {
++	l.end(os.ErrClosed)
++	l.shared.detach(l)
++	return nil
++}
++
++func (l *lane) Protocol() string     { return l.shared.client.Protocol() }
++func (l *lane) RemoteAddr() net.Addr { return l.shared.client.RemoteAddr() }
++func (l *lane) Version() string {
++	return l.shared.client.Version() + ", one connection for both lenses"
++}
++
++func (l *lane) Motor(operation int) error { return l.shared.client.Motor(operation) }
++func (l *lane) StartSpeaker() error       { return l.shared.client.StartSpeaker() }
++func (l *lane) SpeakerCodec() uint32      { return l.shared.client.SpeakerCodec() }
++
++func (l *lane) WriteAudio(codecID uint32, payload []byte) error {
++	return l.shared.client.WriteAudio(codecID, payload)
++}
+diff --git a/pkg/xiaomi/miss/shared_test.go b/pkg/xiaomi/miss/shared_test.go
+new file mode 100644
+index 0000000..b7b0c5e
+--- /dev/null
++++ b/pkg/xiaomi/miss/shared_test.go
+@@ -0,0 +1,219 @@
++package miss
++
++import (
++	"errors"
++	"os"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// dialer opens lenses of a fake camera the way the viewer does.
++type dialer struct {
++	t    *testing.T
++	cam  *fakeCamera
++	keys atomic.Int32 // how often the cloud was asked
++}
++
++func (d *dialer) open(channel, quality string) (*Producer, func() map[string]int) {
++	d.t.Helper()
++	prod, err := DialLens(d.t.Name(), channel, quality, "0", func() (string, error) {
++		d.keys.Add(1)
++		return d.cam.url(d.t, channel), nil
++	})
++	if err != nil {
++		d.t.Fatal(err)
++	}
++	return watch(d.t, prod)
++}
++
++func TestMain(m *testing.M) {
++	sharedLinger, lensTimeout = 150*time.Millisecond, 700*time.Millisecond
++	os.Exit(m.Run())
++}
++
++func TestOneConnectionForBothLenses(t *testing.T) {
++	d := &dialer{t: t, cam: newFakeCamera(t)}
++
++	// The page opens both views at the same moment, in no certain order.
++	var p1, p2 *Producer
++	var seen1, seen2 func() map[string]int
++	var wg sync.WaitGroup
++	wg.Go(func() { p2, seen2 = d.open("2", "3") })
++	wg.Go(func() { p1, seen1 = d.open("", "3") })
++	wg.Wait()
++
++	for i := range 8 {
++		if err := p1.Motor(i%4 + 1); err != nil {
++			t.Fatal(err)
++		}
++	}
++	time.Sleep(300 * time.Millisecond)
++
++	if s := seen1(); s["lens1"] < 20 || s["lens2"] != 0 {
++		t.Errorf("first view: %v", s)
++	}
++	if s := seen2(); s["lens2"] < 20 || s["lens1"] != 0 {
++		t.Errorf("second view: %v", s)
++	}
++	if _, most, motor := d.cam.state(); most != 1 || len(motor) != 8 {
++		t.Errorf("%d connections, want 1; %d motor steps, want 8", most, len(motor))
++	}
++	if n := d.keys.Load(); n != 1 {
++		t.Errorf("asked the cloud %d times, want 1", n)
++	}
++	if !strings.Contains(p1.UserAgent, "one connection") {
++		t.Errorf("the report cannot tell: %s", p1.UserAgent)
++	}
++
++	// One view closes and comes back: the other one must not notice.
++	_ = p2.Stop()
++	before := seen1()["lens1"]
++	time.Sleep(200 * time.Millisecond)
++	p2, seen2 = d.open("2", "3")
++	time.Sleep(100 * time.Millisecond)
++	if s := seen1()["lens1"]; s < before+20 {
++		t.Errorf("the first view stopped at %d frames, before %d", s, before)
++	}
++	if s := seen2(); s["lens2"] < 5 {
++		t.Errorf("the second view did not come back: %v", s)
++	}
++
++	_ = p1.Stop()
++	_ = p2.Stop()
++	d.cam.waitIdle(t)
++	if _, most, _ := d.cam.state(); most != 1 {
++		t.Errorf("%d connections at once, want 1", most)
++	}
++}
++
++func TestQualityOfOneLens(t *testing.T) {
++	d := &dialer{t: t, cam: newFakeCamera(t)}
++
++	p1, seen1 := d.open("", "3")
++	p2, _ := d.open("2", "3")
++
++	// HD to SD: the new stream opens while the old one is still being closed.
++	time.AfterFunc(80*time.Millisecond, func() { _ = p2.Stop() })
++	p2, seen2 := d.open("2", "1")
++	time.Sleep(200 * time.Millisecond)
++
++	if s := seen2(); s["q1"] < 10 || s["q3"] != 0 {
++		t.Errorf("the SD view must begin with SD pictures: %v", s)
++	}
++	if s := seen1(); s["q1"] != 0 || s["q3"] < 10 {
++		t.Errorf("the other lens must keep its quality: %v", s)
++	}
++
++	// Another page wants HD of the same lens: the first viewer wins, and it still plays.
++	p3, seen3 := d.open("2", "3")
++	time.Sleep(200 * time.Millisecond)
++	if s := seen3(); s["q1"] < 10 || s["q3"] != 0 {
++		t.Errorf("a second page must get the running picture: %v", s)
++	}
++
++	want := []string{
++		`{"videoquality":3,"enableaudio":0}`,
++		`{"videoquality":3,"videoquality2":3,"enableaudio":0}`,
++		`{"videoquality":3,"videoquality2":1,"enableaudio":0}`,
++	}
++	d.cam.mu.Lock()
++	if got := strings.Join(d.cam.starts, "\n"); got != strings.Join(want, "\n") {
++		t.Errorf("requests:\n%s", got)
++	}
++	d.cam.mu.Unlock()
++
++	for _, p := range []*Producer{p1, p2, p3} {
++		_ = p.Stop()
++	}
++	d.cam.waitIdle(t)
++	if _, most, _ := d.cam.state(); most != 1 {
++		t.Errorf("%d connections at once, want 1", most)
++	}
++}
++
++func TestCameraThatCannotShare(t *testing.T) {
++	for name, set := range map[string]func(*fakeCamera){
++		"second lens stays dark": func(cam *fakeCamera) { cam.onlyOne = true },
++		"camera hangs up":        func(cam *fakeCamera) { cam.hangsUp = true },
++	} {
++		t.Run(name, func(t *testing.T) {
++			d := &dialer{t: t, cam: newFakeCamera(t)}
++			set(d.cam)
++
++			open := func(channel string) error {
++				prod, err := DialLens(t.Name(), channel, "3", "0", func() (string, error) { return d.cam.url(t, channel), nil })
++				if err == nil {
++					watch(t, prod)
++				}
++				return err
++			}
++
++			var err error
++			for range 3 { // the viewer tries again after an error
++				if err = open(""); errors.Is(err, ErrSeparate) {
++					break
++				}
++				if err = open("2"); errors.Is(err, ErrSeparate) {
++					break
++				}
++			}
++			if !errors.Is(err, ErrSeparate) {
++				t.Fatalf("got %v, want ErrSeparate", err)
++			}
++
++			// from now on each lens gets its own connection right away
++			p1, seen1 := play(t, d.cam.url(t, ""))
++			p2, seen2 := play(t, d.cam.url(t, "2"))
++			time.Sleep(200 * time.Millisecond)
++			if seen1()["lens1"] < 10 || seen2()["lens2"] < 10 {
++				t.Errorf("separate connections: %v %v", seen1(), seen2())
++			}
++			_ = p1.Stop()
++			_ = p2.Stop()
++		})
++	}
++}
++
++func TestSharedConnectionFails(t *testing.T) {
++	// Both views fail together: one request to the cloud, one answer for both.
++	var asked atomic.Int32
++	var wg sync.WaitGroup
++	for _, channel := range []string{"", "2"} {
++		wg.Go(func() {
++			_, err := DialLens(t.Name(), channel, "3", "0", func() (string, error) {
++				asked.Add(1)
++				time.Sleep(200 * time.Millisecond)
++				return "", errors.New("camera is offline")
++			})
++			if err == nil || !strings.Contains(err.Error(), "offline") {
++				t.Errorf("got %v", err)
++			}
++		})
++	}
++	wg.Wait()
++	if asked.Load() != 1 {
++		t.Errorf("asked %d times, want 1", asked.Load())
++	}
++
++	// It is back: the next try must work, and end for both views when it breaks.
++	d := &dialer{t: t, cam: newFakeCamera(t)}
++	prod, err := DialLens(t.Name(), "", "3", "0", func() (string, error) { return d.cam.url(t, ""), nil })
++	if err != nil {
++		t.Fatal(err)
++	}
++	ended := make(chan error, 1)
++	go func() { ended <- prod.Start() }()
++	time.Sleep(100 * time.Millisecond)
++	_ = prod.(*Producer).client.(*lane).shared.client.Close()
++	select {
++	case err = <-ended:
++		if err == nil {
++			t.Error("want an error, or the viewer will not reconnect")
++		}
++	case <-time.After(2 * time.Second):
++		t.Error("the view does not notice that the connection is gone")
++	}
++}
+-- 
+2.43.0
+
