@@ -31,7 +31,7 @@ export async function collect(views, probes, recordings) {
                 `  picture    ${video.videoWidth}x${video.videoHeight} on ${view.quality.toUpperCase()}, ${kbps} kbit/s, ${q.droppedVideoFrames} of ${q.totalVideoFrames} frames dropped`,
                 `  link       ${link || 'unknown'}${view.info.lenses.length > 1 ? shared ? ', one connection for both lenses' : ', a connection of its own' : ''}`,
                 `  first pic  ${(stats.firstFrame / 1000).toFixed(1)} s, connected ${stats.connects} time(s)`);
-            if (view.cam.local && view.route) lines.push('  note       this camera is on your network but went over the internet: run allow-firewall.cmd');
+            if (view.cam.local && view.route) lines.push('  note       this camera is on your network but went over the internet: allow Multiview in Windows Firewall');
         }
         if (stats.lastError) lines.push(`  last error ${scrub(stats.lastError)}`);
     }

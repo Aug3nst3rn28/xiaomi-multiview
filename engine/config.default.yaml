@@ -1,6 +1,6 @@
 # Settings of the camera engine: go2rtc 1.11.0 plus engine/patches.
-# start.cmd copies this file to data/config.yaml. After you sign in, that copy
-# also holds your Xiaomi login token, so never share the data folder.
+# Multiview.exe copies this file to config.yaml on its first start. After you sign in, that copy
+# also holds your Xiaomi login token, so never share it.
 
 app:
   modules: [api, ws, mp4, xiaomi]   # everything else in go2rtc stays off
