@@ -358,6 +358,8 @@ function openSettings() {
                 toggle(info.lenses.length > 1, 'Has two lenses', dual => setOverride(cam.did, {dual})),
                 toggle(info.lenses[0].motor, 'Can pan and tilt', motor => setOverride(cam.did, {motor})));
         }),
+        app.closing ? el('h3', {}, 'Window') : null,
+        app.closing ? el('label', {}, 'When you close the window', closeSelect()) : null,
         app.warnings?.length ? el('p', {class: 'hint'}, `Not everything loaded: ${app.warnings.join('; ')}`) : null,
         el('h3', {}, 'Account'),
         el('p', {class: 'hint'}, 'You stay signed in on this PC until you choose Sign out.'),
@@ -376,6 +378,50 @@ function openSettings() {
                     location.reload();
                 },
             }, 'Sign out')));
+}
+
+function closeSelect() {
+    const select = el('select', {
+        onchange: async () => {
+            try {
+                await engine.setWindowChoice(select.value);
+                app.closing = select.value;
+            } catch (e) {
+                select.value = app.closing;
+                app.toast(e.message);
+            }
+        },
+    }, ...[['ask', 'Ask what to do'], ['background', 'Keep running in the background'], ['quit', 'Quit Multiview']]
+        .map(([value, label]) => el('option', {value}, label)));
+    select.value = app.closing;
+    return select;
+}
+
+// --- the app around this page ---
+
+/** The app sees by this connection that a window is open. Nothing else is sent, except "quit". */
+function holdWindow() {
+    const url = new URL('api/multiview/window', location.href);
+    url.protocol = url.protocol.replace('http', 'ws');
+    const socket = new WebSocket(url);
+    socket.onopen = () => app.ended && location.reload(); // it started again
+    socket.onmessage = ev => {
+        if (ev.data !== 'quit') return;
+        app.ended = true;
+        notice.textContent = 'Multiview has quit. You can close this window.'; // a browser may refuse to do it
+        notice.hidden = false;
+        window.close();
+    };
+    socket.onclose = () => setTimeout(holdWindow, 2000); // the app may start again
+}
+
+async function joinApp() {
+    try {
+        app.closing = (await engine.windowChoice()).close;
+    } catch {
+        return; // demo mode: no app that could stay in the background
+    }
+    holdWindow();
 }
 
 // --- messages instead of the wall ---
@@ -430,6 +476,7 @@ panel.addEventListener('keydown', ev => ev.key === 'Escape' && panel.close());
 new ResizeObserver(arrange).observe(wall);
 
 async function start() {
+    joinApp();
     app.region = app.load('region') || 'sg';
     const layout = app.load('layout');
     if (SIZES.includes(Number(layout))) app.layout = Number(layout);

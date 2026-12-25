@@ -37,6 +37,8 @@ Xiaomi's own Windows viewer is from 2022 and shows only one lens of a dual camer
 2. Windows may say "Windows protected your PC", because the program is not signed. Choose **More info**, then **Run anyway**. You can compare its SHA-256 with the one on the release page, or build it yourself.
 3. Sign in on Xiaomi's own page, by link or QR code, with your Mi Home account.
 
+When you close the window, Multiview asks whether to **quit** or **keep running in the background**. In the background it is an icon beside the clock (Windows may hide it behind the **^** arrow): click it to open the window, right-click it to quit. **Settings** changes what closing does.
+
 Needs Windows 10 or 11 (64-bit) and Google Chrome, which plays the cameras' H.265 video.
 
 **Does it help you? [Give it a star](https://github.com/Aug3nst3rn28/xiaomi-multiview), so that other camera owners find it.**
@@ -81,7 +83,8 @@ Yours is missing or behaves strangely? [Open an issue](https://github.com/Aug3ns
 | The camera ended the connection | Too many viewers. Close Mi Home or the old viewer |
 | Cannot reach Xiaomi | Some campus and office networks block this traffic. Try a phone hotspot |
 | Slow over the internet | Switch that view to SD |
-| 404 or another version is running | Close the black Multiview window and start again |
+| 404 or another version is running | Right-click the Multiview icon beside the clock, choose **Quit Multiview**, and start again. Version 0.2.0 has no icon: close its black window |
+| Something else | `multiview.log`, in the same folder as your login, holds the messages of the last run |
 
 ## Try it without a camera, or build it
 

@@ -14,7 +14,7 @@ async function call(path, query, options = {}) {
         res = await fetch(url, {cache: 'no-store', ...options});
     } catch (e) {
         if (e.name === 'AbortError') throw e;
-        throw new EngineError(0, 'The camera engine is not running. Start it with start.cmd, then reload this page.');
+        throw new EngineError(0, 'The camera engine is not running. Start Multiview again, then reload this page.');
     }
     if (!res.ok) {
         const text = (await res.text()).trim();
@@ -81,6 +81,10 @@ export const engine = {
 
     setStream: (name, src) => call('streams', {name, src}, {method: 'PATCH'}),
     stream: name => json('streams', {src: name}),
+    /** {close: 'ask' | 'background' | 'quit'}: what happens when the last window closes. */
+    windowChoice: () => json('multiview'),
+    setWindowChoice: close => call('multiview', {close}, {method: 'POST'}),
+
     motor: (src, operation) => call('xiaomi/motor', {src, operation}, {method: 'POST'}),
     // With a duration (seconds) the engine never sends a browser it does not know to HLS instead.
     recording: (src, signal) => call('stream.mp4', {src, mp4: 'all', duration: 86400}, {signal}),
