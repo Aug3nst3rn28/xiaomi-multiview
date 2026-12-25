@@ -84,6 +84,7 @@ Yours is missing or behaves strangely? [Open an issue](https://github.com/Aug3ns
 | Cannot reach Xiaomi | Some campus and office networks block this traffic. Try a phone hotspot |
 | Slow over the internet | Switch that view to SD |
 | 404 or another version is running | Right-click the Multiview icon beside the clock, choose **Quit Multiview**, and start again. Version 0.2.0 has no icon: close its black window |
+| A camera at home is slow or does not connect | Windows asks once whether Multiview may use the network: choose **Allow**. To change it later, search Windows for "Allow an app through Windows Firewall" and tick Multiview |
 | Something else | `multiview.log`, in the same folder as your login, holds the messages of the last run |
 
 ## Build it
@@ -92,8 +93,7 @@ Yours is missing or behaves strangely? [Open an issue](https://github.com/Aug3ns
 git clone https://github.com/Aug3nst3rn28/xiaomi-multiview
 ```
 
-- **Build:** `powershell -ExecutionPolicy Bypass -File scripts\build-engine.ps1` (needs Git and Go). The result, `engine\multiview-engine.exe`, is the whole app.
-- **Run it:** `start.cmd` uses the files in `web`, so you can edit the page and reload.
+- **Build:** `powershell -ExecutionPolicy Bypass -File scripts\build-engine.ps1` (needs Git and Go). The result, `Multiview.exe`, is the whole app.
 
 Pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). How the cameras talk: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
