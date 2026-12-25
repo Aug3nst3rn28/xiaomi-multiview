@@ -23,5 +23,6 @@ jobs:
       - name: Test and build
         working-directory: engine/src
         run: |
-          go test ./internal/xiaomi ./internal/streams ./pkg/xiaomi/...
-          GOOS=windows CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /tmp/Multiview.exe .
+          go test ./internal/multiview ./internal/xiaomi ./internal/streams ./pkg/xiaomi/...
+          GOOS=windows go vet ./internal/multiview
+          GOOS=windows CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" -o /tmp/Multiview.exe .

@@ -1,8 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Multiview engine
-set "URL=http://127.0.0.1:1984/"
+title Multiview
 
 if not exist "engine\multiview-engine.exe" (
     echo The camera engine is missing: engine\multiview-engine.exe
@@ -19,30 +18,20 @@ if not exist "data" mkdir "data"
 if not exist "data\config.yaml" copy /y "engine\config.default.yaml" "data\config.yaml" >nul
 
 rem An update that arrived while the engine was running. The old engine must end first,
-rem or this window would only show the new page on top of the old engine.
+rem or this would only show the new page on top of the old engine.
 if exist "engine\multiview-engine.new.exe" (
     taskkill /f /im multiview-engine.exe >nul 2>nul
     ping -n 3 127.0.0.1 >nul
     move /y "engine\multiview-engine.new.exe" "engine\multiview-engine.exe" >nul 2>nul
     if exist "engine\multiview-engine.new.exe" (
         echo The update could not be installed: engine\multiview-engine.exe is in use.
-        echo Close every Multiview window, then run start.cmd again.
+        echo Quit Multiview with its icon beside the clock, then run start.cmd again.
         pause
         exit /b 1
     )
 )
 
-rem Already running: only open the page.
-curl.exe -s -o nul -m 2 "%URL%api" && (
-    call scripts\open.cmd "%URL%"
-    exit /b 0
-)
-
-echo Multiview is starting. The page opens by itself.
-echo Keep this window open while you watch. Close it to stop.
-echo.
-start "" /b cmd /c scripts\open.cmd "%URL%"
-engine\multiview-engine.exe -config data\config.yaml -config engine\config.app.yaml
-echo.
-echo The engine has stopped.
-pause
+rem The engine opens the page and shows an icon beside the clock. This window can go.
+rem If it is already running, it only opens the page.
+set "MULTIVIEW_DATA=%~dp0data"
+start "" "engine\multiview-engine.exe" -config data\config.yaml -config engine\config.app.yaml
