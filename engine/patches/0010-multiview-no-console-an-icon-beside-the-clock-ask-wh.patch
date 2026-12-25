@@ -1,24 +1,609 @@
-From 5e333668c5a08ab95de81e595814cee139982f0f Mon Sep 17 00:00:00 2001
+From b7a835792ce65b1c4ef844cbea463c62c6ea1896 Mon Sep 17 00:00:00 2001
 From: multiview <multiview@localhost>
 Date: Fri, 25 Dec 2026 13:27:42 +0000
 Subject: [PATCH] multiview: no console, an icon beside the clock, ask when the
  window closes
 
 ---
- internal/multiview/multiview.go    |  86 ++++--
- internal/multiview/pages.go        | 168 ++++++++++++
- internal/multiview/pages_test.go   | 112 ++++++++
- internal/multiview/tray_other.go   |  12 +
- internal/multiview/tray_windows.go | 402 +++++++++++++++++++++++++++++
- main.go                            |   1 +
- 6 files changed, 755 insertions(+), 26 deletions(-)
+ internal/multiview/dialog_windows.go | 577 +++++++++++++++++++++++++++
+ internal/multiview/multiview.go      |  86 ++--
+ internal/multiview/pages.go          | 168 ++++++++
+ internal/multiview/pages_test.go     | 112 ++++++
+ internal/multiview/tray_other.go     |  12 +
+ internal/multiview/tray_windows.go   | 271 +++++++++++++
+ main.go                              |   1 +
+ 7 files changed, 1201 insertions(+), 26 deletions(-)
+ create mode 100644 internal/multiview/dialog_windows.go
  create mode 100644 internal/multiview/pages.go
  create mode 100644 internal/multiview/pages_test.go
  create mode 100644 internal/multiview/tray_other.go
  create mode 100644 internal/multiview/tray_windows.go
 
+diff --git a/internal/multiview/dialog_windows.go b/internal/multiview/dialog_windows.go
+new file mode 100644
+index 0000000..a44008d
+--- /dev/null
++++ b/internal/multiview/dialog_windows.go
+@@ -0,0 +1,577 @@
++package multiview
++
++import (
++	"math"
++	"os"
++	"runtime"
++	"sync"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++// The question after the last window closed. It is drawn here and not by Windows, so that it
++// looks like the page: the colours, fonts and sizes are those of web/app.css.
++
++const (
++	colorBar     = 0x2b2e33
++	colorPanel   = 0x26292e
++	colorTile    = 0x101113
++	colorLine    = 0x565b63
++	colorInk     = 0xf1f2f3
++	colorInk2    = 0xbcc1c8
++	colorAmber   = 0xf2b33d
++	colorAmberUp = 0xffc65a // with the mouse on it
++	colorOnAmber = 0x1c1503
++)
++
++const (
++	textTitle    = "You closed the Multiview window"
++	textBody     = "Multiview can stay in the background, as an icon beside the clock. It then opens faster."
++	textKeep     = "Keep running in the background"
++	textQuit     = "Quit Multiview"
++	textRemember = "Do not ask again (you can change this in Settings)"
++)
++
++const (
++	dialogCancel   = 2 // what Windows sends for Esc
++	dialogKeep     = 101
++	dialogQuit     = 102
++	dialogRemember = 103
++)
++
++var (
++	gdi32  = windows.NewLazySystemDLL("gdi32.dll")
++	dwmapi = windows.NewLazySystemDLL("dwmapi.dll")
++
++	adjustWindowRect   = user32.NewProc("AdjustWindowRectExForDpi")
++	beginPaint         = user32.NewProc("BeginPaint")
++	destroyWindow      = user32.NewProc("DestroyWindow")
++	drawText           = user32.NewProc("DrawTextW")
++	endPaint           = user32.NewProc("EndPaint")
++	getClientRect      = user32.NewProc("GetClientRect")
++	getDpiForWindow    = user32.NewProc("GetDpiForWindow")
++	getFocus           = user32.NewProc("GetFocus")
++	getMonitorInfo     = user32.NewProc("GetMonitorInfoW")
++	invalidateRect     = user32.NewProc("InvalidateRect")
++	isDialogMessage    = user32.NewProc("IsDialogMessageW")
++	loadCursor         = user32.NewProc("LoadCursorW")
++	monitorFromPoint   = user32.NewProc("MonitorFromPoint")
++	setCursor          = user32.NewProc("SetCursor")
++	setFocus           = user32.NewProc("SetFocus")
++	setWindowPos       = user32.NewProc("SetWindowPos")
++	trackMouseEvent    = user32.NewProc("TrackMouseEvent")
++	translateMessage   = user32.NewProc("TranslateMessage")
++	bitBlt             = gdi32.NewProc("BitBlt")
++	createCompatible   = gdi32.NewProc("CreateCompatibleDC")
++	createDIBSection   = gdi32.NewProc("CreateDIBSection")
++	createFont         = gdi32.NewProc("CreateFontW")
++	deleteDC           = gdi32.NewProc("DeleteDC")
++	deleteObject       = gdi32.NewProc("DeleteObject")
++	gdiFlush           = gdi32.NewProc("GdiFlush")
++	selectObject       = gdi32.NewProc("SelectObject")
++	setBkMode          = gdi32.NewProc("SetBkMode")
++	setTextColor       = gdi32.NewProc("SetTextColor")
++	setWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
++)
++
++type rect struct{ Left, Top, Right, Bottom int32 }
++
++type paintStruct struct {
++	DC       uintptr
++	Erase    int32
++	Paint    rect
++	_        [2]int32
++	Reserved [32]byte
++}
++
++type drawItem struct {
++	Type, ID, Item, Action, State uint32
++	Window, DC                    uintptr
++	Rect                          rect
++	Data                          uintptr
++}
++
++type trackMouse struct {
++	Size, Flags uint32
++	Window      uintptr
++	HoverTime   uint32
++}
++
++type monitorInfo struct {
++	Size          uint32
++	Monitor, Work rect
++	Flags         uint32
++}
++
++type closeDialog struct {
++	window               uintptr
++	buttons              map[uint32]uintptr
++	hovered              uintptr
++	scale                float64
++	heading, body, label uintptr // fonts
++	title, text          rect
++	remember             bool
++	answer               uint32
++}
++
++var dialog *closeDialog // one at a time, and only its own thread uses it
++
++// askClose shows the question. Closing it without an answer keeps the app running.
++func askClose() (choice string, remember bool) {
++	runtime.LockOSThread() // a window gets its messages on the thread that made it
++	defer runtime.UnlockOSThread()
++
++	d := &closeDialog{buttons: map[uint32]uintptr{}}
++	dialog = d
++	if !d.show() {
++		const yes = 6
++		answer, _ := windows.MessageBox(0, utf16("Keep Multiview running in the background?\n\nYes: it stays as an icon beside the clock.\nNo: it quits."),
++			utf16(title), windows.MB_YESNO|windows.MB_ICONQUESTION|windows.MB_SETFOREGROUND|windows.MB_TOPMOST)
++		if answer == yes {
++			return closeBackground, false
++		}
++		return closeQuit, false
++	}
++	d.run()
++	switch d.answer {
++	case dialogKeep:
++		return closeBackground, d.remember
++	case dialogQuit:
++		return closeQuit, d.remember
++	}
++	return closeBackground, false
++}
++
++const (
++	dialogStyle   = 0x80000000 | 0x00C00000 | 0x00080000 | 0x02000000 // popup, caption, close button, clip children
++	dialogExStyle = 0x00000008 | 0x00040000 | 0x00010000              // topmost, on the taskbar, holds controls
++)
++
++var dialogClass = sync.OnceValue(func() *uint16 {
++	const arrow = 32512
++	class := windowClass{ClassName: utf16("MultiviewDialog"), WndProc: windows.NewCallback(dialogProc)}
++	class.Size = uint32(unsafe.Sizeof(class))
++	class.Cursor, _, _ = loadCursor.Call(0, arrow)
++	class.Icon, class.IconSmall = appIcon(bigIcon), appIcon(smallIcon)
++	_, _, _ = registerClassEx.Call(uintptr(unsafe.Pointer(&class)))
++	return class.ClassName
++})
++
++func (d *closeDialog) show() bool {
++	// The screen the person looks at. The window starts there to learn its scale.
++	var at point
++	_, _, _ = getCursorPos.Call(uintptr(unsafe.Pointer(&at)))
++	const nearest = 2
++	monitor, _, _ := monitorFromPoint.Call(uintptr(uint32(at.X))|uintptr(uint32(at.Y))<<32, nearest)
++	info := monitorInfo{}
++	info.Size = uint32(unsafe.Sizeof(info))
++	_, _, _ = getMonitorInfo.Call(monitor, uintptr(unsafe.Pointer(&info)))
++	work := info.Work
++
++	d.window, _, _ = createWindowEx.Call(dialogExStyle, uintptr(unsafe.Pointer(dialogClass())), uintptr(unsafe.Pointer(utf16(title))),
++		dialogStyle, uintptr(work.Left), uintptr(work.Top), 100, 100, 0, 0, 0, 0)
++	if d.window == 0 {
++		return false
++	}
++
++	// A dark title bar. Windows 10 knows only the first of these.
++	for _, attribute := range [][2]uint32{{20, 1}, {35, bgr(colorBar)}, {36, bgr(colorInk)}, {34, bgr(colorLine)}} {
++		if setWindowAttribute.Find() == nil {
++			_, _, _ = setWindowAttribute.Call(d.window, uintptr(attribute[0]), uintptr(unsafe.Pointer(&attribute[1])), 4)
++		}
++	}
++
++	const child, visible, tabStop, ownerDraw = 0x40000000, 0x10000000, 0x00010000, 0xB
++	for _, button := range []struct {
++		id   uint32
++		text string
++	}{{dialogKeep, textKeep}, {dialogQuit, textQuit}, {dialogRemember, textRemember}} {
++		handle, _, _ := createWindowEx.Call(0, uintptr(unsafe.Pointer(utf16("BUTTON"))), uintptr(unsafe.Pointer(utf16(button.text))),
++			child|visible|tabStop|ownerDraw, 0, 0, 0, 0, d.window, uintptr(button.id), 0, 0)
++		if handle == 0 {
++			_, _, _ = destroyWindow.Call(d.window)
++			return false
++		}
++		d.buttons[button.id] = handle
++	}
++
++	dpi := 96
++	if getDpiForWindow.Find() == nil {
++		if value, _, _ := getDpiForWindow.Call(d.window); value != 0 {
++			dpi = int(value)
++		}
++	}
++	width, height := d.layout(dpi)
++	const showWindow = 0x40
++	x, y := work.Left+(work.Right-work.Left-width)/2, work.Top+(work.Bottom-work.Top-height)/2
++	_, _, _ = setWindowPos.Call(d.window, ^uintptr(0), uintptr(x), uintptr(y), uintptr(width), uintptr(height), showWindow)
++	_, _, _ = setForegroundWindow.Call(d.window) // the browser had the focus
++	_, _, _ = setFocus.Call(d.buttons[dialogKeep])
++	return true
++}
++
++func (d *closeDialog) px(v float64) int32 { return int32(math.Round(v * d.scale)) }
++
++// layout places everything for one screen scale, and returns the size of the whole window.
++func (d *closeDialog) layout(dpi int) (int32, int32) {
++	d.scale = float64(dpi) / 96
++	d.freeFonts()
++	font := func(size float64, weight uintptr, name string) uintptr {
++		const defaultCharset, clearType = 1, 5
++		handle, _, _ := createFont.Call(uintptr(-d.px(size)), 0, 0, 0, weight, 0, 0, 0, defaultCharset, 0, 0, clearType, 0, uintptr(unsafe.Pointer(utf16(name))))
++		return handle
++	}
++	d.heading, d.body, d.label = font(19, 600, "Bahnschrift"), font(14, 400, "Segoe UI"), font(14, 400, "Bahnschrift")
++
++	const padding, inner = 20, 400
++	left, width := d.px(padding), d.px(inner)
++	place := func(id uint32, x, y, w, h int32) {
++		// Around each control is room for the focus ring.
++		ring := d.px(ringSpace)
++		const noZOrder, noActivate = 0x4, 0x10
++		_, _, _ = setWindowPos.Call(d.buttons[id], 0, uintptr(x-ring), uintptr(y-ring), uintptr(w+2*ring), uintptr(h+2*ring), noZOrder|noActivate)
++	}
++
++	y := d.px(padding)
++	_, h := measure(d.heading, textTitle, width)
++	d.title = rect{left, y, left + width, y + h}
++	y += h + d.px(8)
++	_, h = measure(d.body, textBody, width)
++	d.text = rect{left, y, left + width, y + h}
++	y += h + d.px(18)
++
++	keep, _ := measure(d.label, textKeep, width)
++	leave, _ := measure(d.label, textQuit, width)
++	keep, leave = keep+d.px(26), leave+d.px(26)
++	place(dialogKeep, left, y, keep, d.px(32))
++	if keep+d.px(8)+leave > width { // a wide replacement font
++		y += d.px(40)
++		place(dialogQuit, left, y, leave, d.px(32))
++	} else {
++		place(dialogQuit, left+keep+d.px(8), y, leave, d.px(32))
++	}
++	y += d.px(32 + 18)
++
++	w, h := measure(d.body, textRemember, width)
++	h = max(h, d.px(16))
++	place(dialogRemember, left, y, d.px(24)+w, h)
++	y += h + d.px(padding)
++
++	frame := rect{0, 0, 2*left + width, y}
++	_, _, _ = adjustWindowRect.Call(uintptr(unsafe.Pointer(&frame)), dialogStyle, 0, dialogExStyle, uintptr(dpi))
++	return frame.Right - frame.Left, frame.Bottom - frame.Top
++}
++
++func (d *closeDialog) freeFonts() {
++	for _, font := range []uintptr{d.heading, d.body, d.label} {
++		if font != 0 {
++			_, _, _ = deleteObject.Call(font)
++		}
++	}
++	d.heading, d.body, d.label = 0, 0, 0
++}
++
++func (d *closeDialog) run() {
++	const wmKeyDown, wmMouseMove, wmMouseLeave, keyEnter = 0x0100, 0x0200, 0x02A3, 0x0D
++	var msg message
++	for d.answer == 0 {
++		if ok, _, _ := getMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0); int32(ok) <= 0 {
++			break
++		}
++		switch msg.Message {
++		case wmMouseMove:
++			d.hover(msg.Window)
++		case wmMouseLeave:
++			if msg.Window == d.hovered {
++				d.hover(0)
++			}
++		case wmKeyDown:
++			if msg.WParam == keyEnter {
++				focus, _, _ := getFocus.Call()
++				for id, button := range d.buttons {
++					if button == focus {
++						d.pressed(id)
++					}
++				}
++				continue
++			}
++		}
++		if done, _, _ := isDialogMessage.Call(d.window, uintptr(unsafe.Pointer(&msg))); done == 0 {
++			_, _, _ = translateMessage.Call(uintptr(unsafe.Pointer(&msg)))
++			_, _, _ = dispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
++		}
++	}
++	_, _, _ = destroyWindow.Call(d.window)
++	d.freeFonts()
++}
++
++func (d *closeDialog) hover(window uintptr) {
++	if window == d.window {
++		window = 0
++	}
++	if window == d.hovered {
++		return
++	}
++	old := d.hovered
++	d.hovered = window
++	if old != 0 {
++		_, _, _ = invalidateRect.Call(old, 0, 0)
++	}
++	if window != 0 {
++		_, _, _ = invalidateRect.Call(window, 0, 0)
++		const leave = 2
++		track := trackMouse{Flags: leave, Window: window}
++		track.Size = uint32(unsafe.Sizeof(track))
++		_, _, _ = trackMouseEvent.Call(uintptr(unsafe.Pointer(&track)))
++	}
++}
++
++func (d *closeDialog) pressed(id uint32) {
++	if id == dialogRemember {
++		d.remember = !d.remember
++		_, _, _ = invalidateRect.Call(d.buttons[id], 0, 0)
++		return
++	}
++	d.answer = id
++}
++
++func dialogProc(window, msg, wParam uintptr, lParam unsafe.Pointer) uintptr {
++	const (
++		wmPaint, wmClose, wmEraseBackground = 0x000F, 0x0010, 0x0014
++		wmSetCursor, wmDrawItem             = 0x0020, 0x002B
++		wmCommand, wmDpiChanged             = 0x0111, 0x02E0
++	)
++	d := dialog
++	if d != nil && d.window == window {
++		switch msg {
++		case wmPaint:
++			d.paint()
++			return 0
++		case wmEraseBackground:
++			return 1
++		case wmDrawItem:
++			d.drawButton((*drawItem)(lParam))
++			return 1
++		case wmCommand:
++			const clicked, doubleClicked = 0, 5
++			id, code := uint32(wParam&0xffff), wParam>>16&0xffff
++			if id == dialogCancel || d.buttons[id] != 0 && (code == clicked || code == doubleClicked) {
++				d.pressed(id)
++			}
++			return 0
++		case wmClose:
++			d.answer = dialogCancel
++			return 0
++		case wmSetCursor:
++			if wParam != window {
++				const hand = 32649
++				cursor, _, _ := loadCursor.Call(0, hand)
++				_, _, _ = setCursor.Call(cursor)
++				return 1
++			}
++		case wmDpiChanged: // moved to a screen with another scale
++			to := (*rect)(lParam)
++			width, height := d.layout(int(wParam & 0xffff))
++			const noZOrder, noActivate = 0x4, 0x10
++			_, _, _ = setWindowPos.Call(window, 0, uintptr(to.Left), uintptr(to.Top), uintptr(width), uintptr(height), noZOrder|noActivate)
++			_, _, _ = invalidateRect.Call(window, 0, 0)
++			return 0
++		case wmQueryEndSession:
++			return 1
++		case wmEndSession:
++			if wParam != 0 {
++				os.Exit(0)
++			}
++			return 0
++		}
++	}
++	result, _, _ := defWindowProc.Call(window, msg, wParam, uintptr(lParam))
++	return result
++}
++
++func (d *closeDialog) paint() {
++	var ps paintStruct
++	dc, _, _ := beginPaint.Call(d.window, uintptr(unsafe.Pointer(&ps)))
++	var client rect
++	_, _, _ = getClientRect.Call(d.window, uintptr(unsafe.Pointer(&client)))
++	if c := newCanvas(client.Right, client.Bottom); c != nil {
++		c.text(d.heading, textTitle, d.title, colorInk, textWrap)
++		c.text(d.body, textBody, d.text, colorInk2, textWrap)
++		c.copyTo(dc)
++	}
++	_, _, _ = endPaint.Call(d.window, uintptr(unsafe.Pointer(&ps)))
++}
++
++const ringSpace = 4
++
++func (d *closeDialog) drawButton(item *drawItem) {
++	const pressed, focused, hideFocus = 0x1, 0x10, 0x200
++	c := newCanvas(item.Rect.Right, item.Rect.Bottom)
++	if c == nil {
++		return
++	}
++	hovered := item.Window == d.hovered
++	ring, one := d.px(ringSpace), max(d.px(1), 1)
++	box := rect{ring, ring, item.Rect.Right - ring, item.Rect.Bottom - ring}
++	radius := 4 * d.scale
++
++	if item.State&focused != 0 && item.State&hideFocus == 0 {
++		width := d.px(2)
++		c.round(rect{0, 0, item.Rect.Right, item.Rect.Bottom}, radius+float64(ring), colorAmber)
++		c.round(rect{width, width, item.Rect.Right - width, item.Rect.Bottom - width}, radius+float64(ring-width), colorPanel)
++	}
++
++	switch item.ID {
++	case dialogKeep:
++		color := uint32(colorAmber)
++		if hovered && item.State&pressed == 0 {
++			color = colorAmberUp
++		}
++		c.round(box, radius, color)
++		c.text(d.label, textKeep, box, colorOnAmber, textCenter)
++	case dialogQuit:
++		border, fill := uint32(colorLine), uint32(colorPanel)
++		if hovered {
++			border = colorInk2
++		}
++		if item.State&pressed != 0 {
++			fill = colorTile
++		}
++		c.round(box, radius, border)
++		c.round(rect{box.Left + one, box.Top + one, box.Right - one, box.Bottom - one}, radius-float64(one), fill)
++		c.text(d.label, textQuit, box, colorInk, textCenter)
++	case dialogRemember:
++		size := d.px(16)
++		top := box.Top + (box.Bottom-box.Top-size)/2
++		check := rect{box.Left, top, box.Left + size, top + size}
++		border, fill := uint32(colorLine), uint32(colorTile)
++		if hovered {
++			border = colorInk2
++		}
++		if d.remember {
++			border, fill = colorAmber, colorAmber
++		}
++		c.round(check, 3*d.scale, border)
++		c.round(rect{check.Left + one, check.Top + one, check.Right - one, check.Bottom - one}, 3*d.scale-float64(one), fill)
++		if d.remember {
++			x, y, s := float64(check.Left), float64(check.Top), d.scale
++			c.line(x+3.8*s, y+8.2*s, x+6.8*s, y+11.2*s, 2*s, colorOnAmber)
++			c.line(x+6.8*s, y+11.2*s, x+12.2*s, y+5*s, 2*s, colorOnAmber)
++		}
++		c.text(d.body, textRemember, rect{box.Left + d.px(24), box.Top, item.Rect.Right, box.Bottom}, colorInk, textLeft)
++	}
++	c.copyTo(item.DC)
++}
++
++// canvas is a picture in memory: shapes with smooth edges are drawn here, text by Windows.
++type canvas struct {
++	dc, bitmap, before uintptr
++	width, height      int32
++	pixels             []uint32
++}
++
++func newCanvas(width, height int32) *canvas {
++	if width <= 0 || height <= 0 {
++		return nil
++	}
++	header := struct {
++		Size          uint32
++		Width, Height int32
++		Planes, Bits  uint16
++		_             [6]uint32
++	}{Size: 40, Width: width, Height: -height, Planes: 1, Bits: 32}
++	c := &canvas{width: width, height: height}
++	var bits unsafe.Pointer
++	c.dc, _, _ = createCompatible.Call(0)
++	c.bitmap, _, _ = createDIBSection.Call(c.dc, uintptr(unsafe.Pointer(&header)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
++	if c.bitmap == 0 {
++		_, _, _ = deleteDC.Call(c.dc)
++		return nil
++	}
++	c.before, _, _ = selectObject.Call(c.dc, c.bitmap)
++	c.pixels = unsafe.Slice((*uint32)(bits), int(width)*int(height))
++	for i := range c.pixels {
++		c.pixels[i] = colorPanel
++	}
++	return c
++}
++
++// copyTo ends the drawing.
++func (c *canvas) copyTo(dc uintptr) {
++	const sourceCopy = 0x00CC0020
++	_, _, _ = gdiFlush.Call()
++	_, _, _ = bitBlt.Call(dc, 0, 0, uintptr(c.width), uintptr(c.height), c.dc, 0, 0, sourceCopy)
++	_, _, _ = selectObject.Call(c.dc, c.before)
++	_, _, _ = deleteObject.Call(c.bitmap)
++	_, _, _ = deleteDC.Call(c.dc)
++}
++
++// fill paints where distance, in pixels from the edge of a shape, is negative.
++func (c *canvas) fill(area rect, color uint32, distance func(x, y float64) float64) {
++	for y := max(area.Top, 0); y < min(area.Bottom, c.height); y++ {
++		for x := max(area.Left, 0); x < min(area.Right, c.width); x++ {
++			cover := min(max(.5-distance(float64(x)+.5, float64(y)+.5), 0), 1)
++			if cover > 0 {
++				at := &c.pixels[int(y)*int(c.width)+int(x)]
++				*at = mix(*at, color, cover)
++			}
++		}
++	}
++}
++
++func (c *canvas) round(r rect, radius float64, color uint32) {
++	radius = max(radius, 0)
++	halfWidth, halfHeight := float64(r.Right-r.Left)/2, float64(r.Bottom-r.Top)/2
++	middleX, middleY := float64(r.Left)+halfWidth, float64(r.Top)+halfHeight
++	c.fill(r, color, func(x, y float64) float64 {
++		dx, dy := math.Abs(x-middleX)-halfWidth+radius, math.Abs(y-middleY)-halfHeight+radius
++		return math.Hypot(max(dx, 0), max(dy, 0)) + min(max(dx, dy), 0) - radius
++	})
++}
++
++func (c *canvas) line(x1, y1, x2, y2, width float64, color uint32) {
++	dx, dy := x2-x1, y2-y1
++	c.fill(rect{0, 0, c.width, c.height}, color, func(x, y float64) float64 {
++		along := min(max(((x-x1)*dx+(y-y1)*dy)/(dx*dx+dy*dy), 0), 1)
++		return math.Hypot(x-x1-along*dx, y-y1-along*dy) - width/2
++	})
++}
++
++func mix(from, to uint32, part float64) uint32 {
++	var result uint32
++	for shift := 0; shift < 24; shift += 8 {
++		a, b := float64(from>>shift&0xff), float64(to>>shift&0xff)
++		result |= uint32(math.Round(a+(b-a)*part)) << shift
++	}
++	return result
++}
++
++// bgr is the order in which Windows takes a colour.
++func bgr(rgb uint32) uint32 { return rgb&0xff<<16 | rgb&0xff00 | rgb>>16&0xff }
++
++const (
++	textLeft   = 0x4 | 0x20 | 0x800       // one line, in the middle of its height
++	textCenter = 0x1 | 0x4 | 0x20 | 0x800 // and of its width
++	textWrap   = 0x10 | 0x800
++	textSize   = 0x400
++)
++
++func (c *canvas) text(font uintptr, s string, r rect, color uint32, format uintptr) {
++	const transparent = 1
++	before, _, _ := selectObject.Call(c.dc, font)
++	_, _, _ = setBkMode.Call(c.dc, transparent)
++	_, _, _ = setTextColor.Call(c.dc, uintptr(bgr(color)))
++	_, _, _ = drawText.Call(c.dc, uintptr(unsafe.Pointer(utf16(s))), ^uintptr(0), uintptr(unsafe.Pointer(&r)), format)
++	_, _, _ = selectObject.Call(c.dc, before)
++}
++
++func measure(font uintptr, s string, width int32) (int32, int32) {
++	dc, _, _ := createCompatible.Call(0)
++	before, _, _ := selectObject.Call(dc, font)
++	r := rect{Right: width}
++	_, _, _ = drawText.Call(dc, uintptr(unsafe.Pointer(utf16(s))), ^uintptr(0), uintptr(unsafe.Pointer(&r)), textWrap|textSize)
++	_, _, _ = selectObject.Call(dc, before)
++	_, _, _ = deleteDC.Call(dc)
++	return r.Right, r.Bottom
++}
 diff --git a/internal/multiview/multiview.go b/internal/multiview/multiview.go
-index 5683b93..db16b83 100644
+index 5683b93..1c240f3 100644
 --- a/internal/multiview/multiview.go
 +++ b/internal/multiview/multiview.go
 @@ -12,6 +12,7 @@ import (
@@ -43,7 +628,7 @@ index 5683b93..db16b83 100644
 +	script := dir != ""
 +	if !script {
 +		if len(os.Args) > 1 {
-+			return true // a plain engine, for example for demo mode
++			return true // a plain engine with its own settings
 +		}
 +		if _, err := fs.Stat(files, "files/web"); err != nil {
 +			return true // built without the page
@@ -458,10 +1043,10 @@ index 0000000..a35ca4f
 +func showMessage(string)       {}
 diff --git a/internal/multiview/tray_windows.go b/internal/multiview/tray_windows.go
 new file mode 100644
-index 0000000..9f8ad7b
+index 0000000..682dfb3
 --- /dev/null
 +++ b/internal/multiview/tray_windows.go
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,271 @@
 +package multiview
 +
 +import (
@@ -470,7 +1055,6 @@ index 0000000..9f8ad7b
 +	"os"
 +	"runtime"
 +	"sync"
-+	"syscall"
 +	"unsafe"
 +
 +	"golang.org/x/sys/windows"
@@ -482,9 +1066,8 @@ index 0000000..9f8ad7b
 +const title = "Multiview"
 +
 +var (
-+	user32   = windows.NewLazySystemDLL("user32.dll")
-+	shell32  = windows.NewLazySystemDLL("shell32.dll")
-+	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
++	user32  = windows.NewLazySystemDLL("user32.dll")
++	shell32 = windows.NewLazySystemDLL("shell32.dll")
 +
 +	appendMenu            = user32.NewProc("AppendMenuW")
 +	createIconFromRes     = user32.NewProc("CreateIconFromResourceEx")
@@ -502,12 +1085,8 @@ index 0000000..9f8ad7b
 +	setDpiAwareness       = user32.NewProc("SetProcessDpiAwarenessContext")
 +	setForegroundWindow   = user32.NewProc("SetForegroundWindow")
 +	setMenuDefaultItem    = user32.NewProc("SetMenuDefaultItem")
-+	setWindowPos          = user32.NewProc("SetWindowPos")
 +	trackPopupMenu        = user32.NewProc("TrackPopupMenu")
 +	shellNotifyIcon       = shell32.NewProc("Shell_NotifyIconW")
-+	createActCtx          = kernel32.NewProc("CreateActCtxW")
-+	activateActCtx        = kernel32.NewProc("ActivateActCtx")
-+	deactivateActCtx      = kernel32.NewProc("DeactivateActCtx")
 +)
 +
 +const (
@@ -522,6 +1101,8 @@ index 0000000..9f8ad7b
 +	nifMessage, nifIcon, nifTip, nifInfo = 1, 2, 4, 16
 +
 +	menuOpen, menuQuit = 1, 2
++
++	bigIcon, smallIcon = 11, 49 // widths, for GetSystemMetrics
 +)
 +
 +type point struct{ X, Y int32 }
@@ -627,7 +1208,7 @@ index 0000000..9f8ad7b
 +
 +	tray.Lock()
 +	tray.data = notifyIconData{
-+		Window: window, ID: 1, Flags: nifMessage | nifIcon | nifTip, CallbackMessage: wmTray, Icon: trayIcon(),
++		Window: window, ID: 1, Flags: nifMessage | nifIcon | nifTip, CallbackMessage: wmTray, Icon: appIcon(smallIcon),
 +	}
 +	tray.data.Size = uint32(unsafe.Sizeof(tray.data))
 +	copy(tray.data.Tip[:], windows.StringToUTF16("Multiview is running"))
@@ -688,136 +1269,9 @@ index 0000000..9f8ad7b
 +	}
 +}
 +
-+// askClose shows the question after the last window closed.
-+func askClose() (choice string, remember bool) {
-+	runtime.LockOSThread()
-+	defer runtime.UnlockOSThread()
-+
-+	if choice, remember, ok := taskDialog(); ok {
-+		return choice, remember
-+	}
-+	const yes = 6
-+	answer, _ := windows.MessageBox(0, utf16("Keep Multiview running in the background?\n\nYes: it stays as an icon beside the clock.\nNo: it quits."),
-+		utf16(title), windows.MB_YESNO|windows.MB_ICONQUESTION|windows.MB_SETFOREGROUND|windows.MB_TOPMOST)
-+	if answer == yes {
-+		return closeBackground, false
-+	}
-+	return closeQuit, false
-+}
-+
-+const manifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><dependency><dependentAssembly>
-+<assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
-+</dependentAssembly></dependency></assembly>`
-+
-+type actCtx struct {
-+	Size, Flags                                      uint32
-+	Source                                           *uint16
-+	Architecture, Language                           uint16
-+	AssemblyDirectory, ResourceName, ApplicationName *uint16
-+	Module                                           uintptr
-+}
-+
-+// taskDialog is not ok where Windows cannot show one. It is part of version 6 of the common
-+// controls, which a program gets only if it asks for them with a manifest.
-+func taskDialog() (choice string, remember, ok bool) {
-+	if unsafe.Sizeof(uintptr(0)) != 8 {
-+		return // the layout below is the 64-bit one
-+	}
-+	file, err := os.CreateTemp("", "multiview-*.manifest")
-+	if err != nil {
-+		return
-+	}
-+	defer os.Remove(file.Name())
-+	_, err = file.WriteString(manifest)
-+	if file.Close() != nil || err != nil {
-+		return
-+	}
-+	ctx := actCtx{Source: utf16(file.Name())}
-+	ctx.Size = uint32(unsafe.Sizeof(ctx))
-+	handle, _, _ := createActCtx.Call(uintptr(unsafe.Pointer(&ctx)))
-+	if handle == uintptr(windows.InvalidHandle) {
-+		return
-+	}
-+	var cookie uintptr
-+	if done, _, _ := activateActCtx.Call(handle, uintptr(unsafe.Pointer(&cookie))); done == 0 {
-+		return
-+	}
-+	defer func() { _, _, _ = deactivateActCtx.Call(0, cookie) }()
-+
-+	controls, err := windows.LoadLibrary("comctl32.dll")
-+	if err != nil {
-+		return
-+	}
-+	show, err := windows.GetProcAddress(controls, "TaskDialogIndirect")
-+	if err != nil {
-+		return
-+	}
-+
-+	const (
-+		cancel, buttonQuit, buttonKeep = 2, 101, 102
-+
-+		allowCancel, commandLinks = 0x8, 0x10
-+	)
-+	var pins runtime.Pinner // the structures hold addresses as plain numbers
-+	defer pins.Unpin()
-+	text := func(s string) uint64 {
-+		p := utf16(s)
-+		pins.Pin(p)
-+		return uint64(uintptr(unsafe.Pointer(p)))
-+	}
-+
-+	// Both structures are packed, which Go cannot express.
-+	le := binary.LittleEndian
-+	buttons := make([]byte, 24)
-+	le.PutUint32(buttons[0:], buttonKeep)
-+	le.PutUint64(buttons[4:], text("Keep running in the background\nMultiview stays as an icon beside the clock and opens faster."))
-+	le.PutUint32(buttons[12:], buttonQuit)
-+	le.PutUint64(buttons[16:], text("Quit Multiview\nEverything stops until you start it again."))
-+	pins.Pin(&buttons[0])
-+
-+	config := make([]byte, 160)
-+	le.PutUint32(config[0:], 160)
-+	le.PutUint32(config[20:], allowCancel|commandLinks)
-+	le.PutUint64(config[28:], text(title))
-+	le.PutUint64(config[44:], text("You closed the Multiview window"))
-+	le.PutUint64(config[52:], text("What should Multiview do now?"))
-+	le.PutUint32(config[60:], 2)
-+	le.PutUint64(config[64:], uint64(uintptr(unsafe.Pointer(&buttons[0]))))
-+	le.PutUint32(config[72:], buttonKeep)
-+	le.PutUint64(config[92:], text("Do not ask again (you can change this in Settings)"))
-+	le.PutUint64(config[140:], uint64(dialogCallback()))
-+
-+	var button, checked int32
-+	result, _, _ := syscall.SyscallN(show, uintptr(unsafe.Pointer(&config[0])), uintptr(unsafe.Pointer(&button)), 0, uintptr(unsafe.Pointer(&checked)))
-+	if int32(result) < 0 {
-+		return
-+	}
-+	switch button {
-+	case buttonQuit:
-+		return closeQuit, checked != 0, true
-+	case buttonKeep:
-+		return closeBackground, checked != 0, true
-+	}
-+	return closeBackground, false, true // closed without an answer
-+}
-+
-+// The browser had the focus, so the dialog would open behind other windows.
-+var dialogCallback = sync.OnceValue(func() uintptr {
-+	return windows.NewCallback(func(window, event, wParam, lParam, data uintptr) uintptr {
-+		const created, topmost, noSize, noMove = 0, ^uintptr(0), 0x1, 0x2
-+		if uint32(event) == created {
-+			_, _, _ = setWindowPos.Call(window, topmost, 0, 0, 0, 0, noSize|noMove)
-+			_, _, _ = setForegroundWindow.Call(window)
-+		}
-+		return 0
-+	})
-+})
-+
-+// trayIcon draws the icon of the page, two pictures side by side, in the size this screen needs.
-+func trayIcon() uintptr {
-+	const smallIconWidth = 49
-+	width, _, _ := getSystemMetrics.Call(smallIconWidth)
++// appIcon draws the icon of the page, two pictures side by side, in the size this screen needs.
++func appIcon(metric uintptr) uintptr {
++	width, _, _ := getSystemMetrics.Call(metric)
 +	size := max(int(width), 16)
 +	icon := drawIcon(size)
 +	handle, _, _ := createIconFromRes.Call(uintptr(unsafe.Pointer(&icon[0])), uintptr(len(icon)), 1, 0x00030000, uintptr(size), uintptr(size), 0)
