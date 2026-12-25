@@ -419,7 +419,7 @@ async function joinApp() {
     try {
         app.closing = (await engine.windowChoice()).close;
     } catch {
-        return; // demo mode: no app that could stay in the background
+        return; // a plain engine: no app that could stay in the background
     }
     holdWindow();
 }

@@ -29,7 +29,7 @@ Xiaomi's own Windows viewer is from 2022 and shows only one lens of a dual camer
 
 ![Recordings with a timeline for each lens](docs/recordings.png)
 
-*Pictures from demo mode.*
+*The cameras in these pictures are drawings.*
 
 ## Get started
 
@@ -86,14 +86,14 @@ Yours is missing or behaves strangely? [Open an issue](https://github.com/Aug3ns
 | 404 or another version is running | Right-click the Multiview icon beside the clock, choose **Quit Multiview**, and start again. Version 0.2.0 has no icon: close its black window |
 | Something else | `multiview.log`, in the same folder as your login, holds the messages of the last run |
 
-## Try it without a camera, or build it
+## Build it
 
 ```
 git clone https://github.com/Aug3nst3rn28/xiaomi-multiview
 ```
 
 - **Build:** `powershell -ExecutionPolicy Bypass -File scripts\build-engine.ps1` (needs Git and Go). The result, `engine\multiview-engine.exe`, is the whole app.
-- **Demo mode:** after that, `demo.cmd` runs with pretend cameras (needs Node.js).
+- **Run it:** `start.cmd` uses the files in `web`, so you can edit the page and reload.
 
 Pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). How the cameras talk: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
