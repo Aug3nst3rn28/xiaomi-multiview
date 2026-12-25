@@ -37,7 +37,7 @@ Xiaomi's own Windows viewer is from 2022 and shows only one lens of a dual camer
 2. Windows may say "Windows protected your PC", because the program is not signed. Choose **More info**, then **Run anyway**. You can compare its SHA-256 with the one on the release page, or build it yourself.
 3. Sign in on Xiaomi's own page, by link or QR code, with your Mi Home account.
 
-When you close the window, Multiview asks whether to **quit** or **keep running in the background**. In the background it is an icon beside the clock (Windows may hide it behind the **^** arrow): click it to open the window, right-click it to quit. **Settings** changes what closing does.
+When you close the window, Multiview asks whether to **quit** or **keep running in the background**. In the background it is an icon beside the clock (Windows may hide it behind the **^** arrow): click it to open the window, right-click it to quit. **Settings** changes what closing does, and switches between dark and light.
 
 Needs Windows 10 or 11 (64-bit) and Google Chrome, which plays the cameras' H.265 video.
 

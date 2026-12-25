@@ -243,7 +243,7 @@ export class Timeline {
                 if (left !== null) c.fillRect(left, top, right - left, row);
             };
             paint(false, color('--line'), .8);
-            paint(true, color('--amber'), 1.5);
+            paint(true, color('--mark'), 1.5);
             c.restore();
         });
 

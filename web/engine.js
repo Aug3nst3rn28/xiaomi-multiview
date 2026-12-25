@@ -81,9 +81,9 @@ export const engine = {
 
     setStream: (name, src) => call('streams', {name, src}, {method: 'PATCH'}),
     stream: name => json('streams', {src: name}),
-    /** {close: 'ask' | 'background' | 'quit'}: what happens when the last window closes. */
-    windowChoice: () => json('multiview'),
-    setWindowChoice: close => call('multiview', {close}, {method: 'POST'}),
+    /** {close: 'ask' | 'background' | 'quit', theme: 'dark' | 'light' | 'system'}: choices the app keeps. */
+    appChoices: () => json('multiview'),
+    setAppChoice: choice => call('multiview', choice, {method: 'POST'}),
 
     motor: (src, operation) => call('xiaomi/motor', {src, operation}, {method: 'POST'}),
     // With a duration (seconds) the engine never sends a browser it does not know to HLS instead.

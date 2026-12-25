@@ -1,18 +1,18 @@
-From b7a835792ce65b1c4ef844cbea463c62c6ea1896 Mon Sep 17 00:00:00 2001
+From 9f57339729c90277a89f9c4649d2fb4aefa1508f Mon Sep 17 00:00:00 2001
 From: multiview <multiview@localhost>
 Date: Fri, 25 Dec 2026 13:27:42 +0000
 Subject: [PATCH] multiview: no console, an icon beside the clock, ask when the
  window closes
 
 ---
- internal/multiview/dialog_windows.go | 577 +++++++++++++++++++++++++++
+ internal/multiview/dialog_windows.go | 611 +++++++++++++++++++++++++++
  internal/multiview/multiview.go      |  86 ++--
- internal/multiview/pages.go          | 168 ++++++++
- internal/multiview/pages_test.go     | 112 ++++++
+ internal/multiview/pages.go          | 193 +++++++++
+ internal/multiview/pages_test.go     | 113 +++++
  internal/multiview/tray_other.go     |  12 +
- internal/multiview/tray_windows.go   | 271 +++++++++++++
+ internal/multiview/tray_windows.go   | 271 ++++++++++++
  main.go                              |   1 +
- 7 files changed, 1201 insertions(+), 26 deletions(-)
+ 7 files changed, 1261 insertions(+), 26 deletions(-)
  create mode 100644 internal/multiview/dialog_windows.go
  create mode 100644 internal/multiview/pages.go
  create mode 100644 internal/multiview/pages_test.go
@@ -21,10 +21,10 @@ Subject: [PATCH] multiview: no console, an icon beside the clock, ask when the
 
 diff --git a/internal/multiview/dialog_windows.go b/internal/multiview/dialog_windows.go
 new file mode 100644
-index 0000000..a44008d
+index 0000000..71a8594
 --- /dev/null
 +++ b/internal/multiview/dialog_windows.go
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,611 @@
 +package multiview
 +
 +import (
@@ -35,22 +35,55 @@ index 0000000..a44008d
 +	"unsafe"
 +
 +	"golang.org/x/sys/windows"
++	"golang.org/x/sys/windows/registry"
 +)
 +
 +// The question after the last window closed. It is drawn here and not by Windows, so that it
 +// looks like the page: the colours, fonts and sizes are those of web/app.css.
 +
++type palette struct {
++	bar, panel, tile, line, ink, ink2 uint32
++	mark                              uint32 // amber for lines
++	amberUp                           uint32 // with the mouse on it
++	dark                              uint32 // 1 for Windows' own dark title bar
++}
++
 +const (
-+	colorBar     = 0x2b2e33
-+	colorPanel   = 0x26292e
-+	colorTile    = 0x101113
-+	colorLine    = 0x565b63
-+	colorInk     = 0xf1f2f3
-+	colorInk2    = 0xbcc1c8
 +	colorAmber   = 0xf2b33d
-+	colorAmberUp = 0xffc65a // with the mouse on it
 +	colorOnAmber = 0x1c1503
 +)
++
++var (
++	darkColors = palette{
++		bar: 0x2b2e33, panel: 0x26292e, tile: 0x101113, line: 0x565b63, ink: 0xf1f2f3, ink2: 0xbcc1c8,
++		mark: colorAmber, amberUp: 0xffc65a, dark: 1,
++	}
++	lightColors = palette{
++		bar: 0xf4f5f6, panel: 0xfafbfb, tile: 0xffffff, line: 0x858b94, ink: 0x1d2024, ink2: 0x474d55,
++		mark: 0x995c00, amberUp: 0xffc65a,
++	}
++)
++
++func themeColors() palette {
++	theme := themeDark
++	if watch != nil {
++		theme = watch.theme.get()
++	}
++	if theme == themeLight || theme == themeSystem && systemIsLight() {
++		return lightColors
++	}
++	return darkColors
++}
++
++func systemIsLight() bool {
++	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
++	if err != nil {
++		return false
++	}
++	defer key.Close()
++	light, _, err := key.GetIntegerValue("AppsUseLightTheme")
++	return err == nil && light != 0
++}
 +
 +const (
 +	textTitle    = "You closed the Multiview window"
@@ -132,6 +165,7 @@ index 0000000..a44008d
 +}
 +
 +type closeDialog struct {
++	colors               palette
 +	window               uintptr
 +	buttons              map[uint32]uintptr
 +	hovered              uintptr
@@ -149,7 +183,7 @@ index 0000000..a44008d
 +	runtime.LockOSThread() // a window gets its messages on the thread that made it
 +	defer runtime.UnlockOSThread()
 +
-+	d := &closeDialog{buttons: map[uint32]uintptr{}}
++	d := &closeDialog{colors: themeColors(), buttons: map[uint32]uintptr{}}
 +	dialog = d
 +	if !d.show() {
 +		const yes = 6
@@ -202,8 +236,8 @@ index 0000000..a44008d
 +		return false
 +	}
 +
-+	// A dark title bar. Windows 10 knows only the first of these.
-+	for _, attribute := range [][2]uint32{{20, 1}, {35, bgr(colorBar)}, {36, bgr(colorInk)}, {34, bgr(colorLine)}} {
++	// The title bar. Windows 10 knows only the first of these.
++	for _, attribute := range [][2]uint32{{20, d.colors.dark}, {35, bgr(d.colors.bar)}, {36, bgr(d.colors.ink)}, {34, bgr(d.colors.line)}} {
 +		if setWindowAttribute.Find() == nil {
 +			_, _, _ = setWindowAttribute.Call(d.window, uintptr(attribute[0]), uintptr(unsafe.Pointer(&attribute[1])), 4)
 +		}
@@ -422,9 +456,9 @@ index 0000000..a44008d
 +	dc, _, _ := beginPaint.Call(d.window, uintptr(unsafe.Pointer(&ps)))
 +	var client rect
 +	_, _, _ = getClientRect.Call(d.window, uintptr(unsafe.Pointer(&client)))
-+	if c := newCanvas(client.Right, client.Bottom); c != nil {
-+		c.text(d.heading, textTitle, d.title, colorInk, textWrap)
-+		c.text(d.body, textBody, d.text, colorInk2, textWrap)
++	if c := newCanvas(client.Right, client.Bottom, d.colors.panel); c != nil {
++		c.text(d.heading, textTitle, d.title, d.colors.ink, textWrap)
++		c.text(d.body, textBody, d.text, d.colors.ink2, textWrap)
 +		c.copyTo(dc)
 +	}
 +	_, _, _ = endPaint.Call(d.window, uintptr(unsafe.Pointer(&ps)))
@@ -434,7 +468,7 @@ index 0000000..a44008d
 +
 +func (d *closeDialog) drawButton(item *drawItem) {
 +	const pressed, focused, hideFocus = 0x1, 0x10, 0x200
-+	c := newCanvas(item.Rect.Right, item.Rect.Bottom)
++	c := newCanvas(item.Rect.Right, item.Rect.Bottom, d.colors.panel)
 +	if c == nil {
 +		return
 +	}
@@ -445,36 +479,36 @@ index 0000000..a44008d
 +
 +	if item.State&focused != 0 && item.State&hideFocus == 0 {
 +		width := d.px(2)
-+		c.round(rect{0, 0, item.Rect.Right, item.Rect.Bottom}, radius+float64(ring), colorAmber)
-+		c.round(rect{width, width, item.Rect.Right - width, item.Rect.Bottom - width}, radius+float64(ring-width), colorPanel)
++		c.round(rect{0, 0, item.Rect.Right, item.Rect.Bottom}, radius+float64(ring), d.colors.mark)
++		c.round(rect{width, width, item.Rect.Right - width, item.Rect.Bottom - width}, radius+float64(ring-width), d.colors.panel)
 +	}
 +
 +	switch item.ID {
 +	case dialogKeep:
 +		color := uint32(colorAmber)
 +		if hovered && item.State&pressed == 0 {
-+			color = colorAmberUp
++			color = d.colors.amberUp
 +		}
 +		c.round(box, radius, color)
 +		c.text(d.label, textKeep, box, colorOnAmber, textCenter)
 +	case dialogQuit:
-+		border, fill := uint32(colorLine), uint32(colorPanel)
++		border, fill := d.colors.line, d.colors.panel
 +		if hovered {
-+			border = colorInk2
++			border = d.colors.ink2
 +		}
 +		if item.State&pressed != 0 {
-+			fill = colorTile
++			fill = d.colors.tile
 +		}
 +		c.round(box, radius, border)
 +		c.round(rect{box.Left + one, box.Top + one, box.Right - one, box.Bottom - one}, radius-float64(one), fill)
-+		c.text(d.label, textQuit, box, colorInk, textCenter)
++		c.text(d.label, textQuit, box, d.colors.ink, textCenter)
 +	case dialogRemember:
 +		size := d.px(16)
 +		top := box.Top + (box.Bottom-box.Top-size)/2
 +		check := rect{box.Left, top, box.Left + size, top + size}
-+		border, fill := uint32(colorLine), uint32(colorTile)
++		border, fill := d.colors.line, d.colors.tile
 +		if hovered {
-+			border = colorInk2
++			border = d.colors.ink2
 +		}
 +		if d.remember {
 +			border, fill = colorAmber, colorAmber
@@ -486,7 +520,7 @@ index 0000000..a44008d
 +			c.line(x+3.8*s, y+8.2*s, x+6.8*s, y+11.2*s, 2*s, colorOnAmber)
 +			c.line(x+6.8*s, y+11.2*s, x+12.2*s, y+5*s, 2*s, colorOnAmber)
 +		}
-+		c.text(d.body, textRemember, rect{box.Left + d.px(24), box.Top, item.Rect.Right, box.Bottom}, colorInk, textLeft)
++		c.text(d.body, textRemember, rect{box.Left + d.px(24), box.Top, item.Rect.Right, box.Bottom}, d.colors.ink, textLeft)
 +	}
 +	c.copyTo(item.DC)
 +}
@@ -498,7 +532,7 @@ index 0000000..a44008d
 +	pixels             []uint32
 +}
 +
-+func newCanvas(width, height int32) *canvas {
++func newCanvas(width, height int32, background uint32) *canvas {
 +	if width <= 0 || height <= 0 {
 +		return nil
 +	}
@@ -519,7 +553,7 @@ index 0000000..a44008d
 +	c.before, _, _ = selectObject.Call(c.dc, c.bitmap)
 +	c.pixels = unsafe.Slice((*uint32)(bits), int(width)*int(height))
 +	for i := range c.pixels {
-+		c.pixels[i] = colorPanel
++		c.pixels[i] = background
 +	}
 +	return c
 +}
@@ -603,7 +637,7 @@ index 0000000..a44008d
 +	return r.Right, r.Bottom
 +}
 diff --git a/internal/multiview/multiview.go b/internal/multiview/multiview.go
-index 5683b93..1c240f3 100644
+index 5683b93..e08d970 100644
 --- a/internal/multiview/multiview.go
 +++ b/internal/multiview/multiview.go
 @@ -12,6 +12,7 @@ import (
@@ -678,7 +712,7 @@ index 5683b93..1c240f3 100644
 -	fmt.Println()
 +	if hasTray {
 +		logTo(filepath.Join(dir, "multiview.log"))
-+		watch = newWindows(filepath.Join(dir, "on-close"))
++		watch = newWindows(dir)
 +		startTray()
 +	}
 +	fmt.Println("Multiview is running. Your settings and login are in " + dir)
@@ -733,16 +767,18 @@ index 5683b93..1c240f3 100644
  	version, _ := files.ReadFile("files/version")
 diff --git a/internal/multiview/pages.go b/internal/multiview/pages.go
 new file mode 100644
-index 0000000..0b40c88
+index 0000000..a157651
 --- /dev/null
 +++ b/internal/multiview/pages.go
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,193 @@
 +package multiview
 +
 +import (
 +	"net/http"
 +	"net/url"
 +	"os"
++	"path/filepath"
++	"slices"
 +	"strings"
 +	"sync"
 +	"time"
@@ -758,14 +794,38 @@ index 0000000..0b40c88
 +	closeQuit       = "quit"
 +)
 +
++// The colours of the page and of the windows the app draws.
++const (
++	themeDark   = "dark"
++	themeLight  = "light"
++	themeSystem = "system"
++)
++
++// setting is a choice in a small file of its own. The first option is the default.
++type setting struct {
++	file    string
++	options []string
++}
++
++func (s setting) get() string {
++	data, _ := os.ReadFile(s.file)
++	if value := strings.TrimSpace(string(data)); slices.Contains(s.options, value) {
++		return value
++	}
++	return s.options[0]
++}
++
++func (s setting) set(value string) error { return os.WriteFile(s.file, []byte(value), 0o600) }
++
 +// A page that reloads is gone for a moment too.
 +const reloadTime = 2 * time.Second
 +
 +// openWindows knows which pages are open: each one holds a WebSocket for as long as it lives.
 +// Chrome itself cannot tell, its process hands the window over to one that already runs.
 +type openWindows struct {
-+	file  string // keeps the choice
-+	grace time.Duration
++	onClose setting
++	theme   setting
++	grace   time.Duration
 +
 +	ask    func() (choice string, remember bool)
 +	notify func()
@@ -779,9 +839,11 @@ index 0000000..0b40c88
 +
 +var watch *openWindows // nil for a plain engine
 +
-+func newWindows(file string) *openWindows {
++func newWindows(dir string) *openWindows {
 +	return &openWindows{
-+		file: file, grace: reloadTime, pages: map[*websocket.Conn]bool{},
++		onClose: setting{filepath.Join(dir, "on-close"), []string{closeAsk, closeBackground, closeQuit}},
++		theme:   setting{filepath.Join(dir, "theme"), []string{themeDark, themeLight, themeSystem}},
++		grace:   reloadTime, pages: map[*websocket.Conn]bool{},
 +		ask: askClose, notify: notifyBackground, quit: quit,
 +	}
 +}
@@ -791,19 +853,11 @@ index 0000000..0b40c88
 +	if watch == nil {
 +		return
 +	}
-+	api.HandleFunc("api/multiview", watch.serveChoice)
++	api.HandleFunc("api/multiview", watch.serveChoices)
 +	api.HandleFunc("api/multiview/window", watch.serveWindow)
 +}
 +
-+func (o *openWindows) choice() string {
-+	data, _ := os.ReadFile(o.file)
-+	if choice := strings.TrimSpace(string(data)); choice == closeBackground || choice == closeQuit {
-+		return choice
-+	}
-+	return closeAsk
-+}
-+
-+func (o *openWindows) serveChoice(w http.ResponseWriter, r *http.Request) {
++func (o *openWindows) serveChoices(w http.ResponseWriter, r *http.Request) {
 +	if r.Method == http.MethodPost {
 +		// Other web sites can send a POST here as well.
 +		if origin := r.Header.Get("Origin"); origin != "" {
@@ -812,17 +866,22 @@ index 0000000..0b40c88
 +				return
 +			}
 +		}
-+		choice := r.URL.Query().Get("close")
-+		if choice != closeAsk && choice != closeBackground && choice != closeQuit {
-+			http.Error(w, "unknown choice", http.StatusBadRequest)
-+			return
-+		}
-+		if err := os.WriteFile(o.file, []byte(choice), 0o600); err != nil {
-+			http.Error(w, err.Error(), http.StatusInternalServerError)
-+			return
++		for name, setting := range map[string]setting{"close": o.onClose, "theme": o.theme} {
++			if !r.URL.Query().Has(name) {
++				continue
++			}
++			value := r.URL.Query().Get(name)
++			if !slices.Contains(setting.options, value) {
++				http.Error(w, "unknown choice", http.StatusBadRequest)
++				return
++			}
++			if err := setting.set(value); err != nil {
++				http.Error(w, err.Error(), http.StatusInternalServerError)
++				return
++			}
 +		}
 +	}
-+	api.ResponseJSON(w, map[string]string{"close": o.choice()})
++	api.ResponseJSON(w, map[string]string{"close": o.onClose.get(), "theme": o.theme.get()})
 +}
 +
 +func (o *openWindows) serveWindow(w http.ResponseWriter, r *http.Request) {
@@ -865,14 +924,14 @@ index 0000000..0b40c88
 +		o.mu.Unlock()
 +		return
 +	}
-+	choice := o.choice()
++	choice := o.onClose.get()
 +	o.asking = choice == closeAsk
 +	o.mu.Unlock()
 +
 +	if choice == closeAsk {
 +		var remember bool
 +		if choice, remember = o.ask(); remember {
-+			_ = os.WriteFile(o.file, []byte(choice), 0o600)
++			_ = o.onClose.set(choice)
 +		}
 +		o.mu.Lock()
 +		o.asking = false
@@ -907,17 +966,15 @@ index 0000000..0b40c88
 +}
 diff --git a/internal/multiview/pages_test.go b/internal/multiview/pages_test.go
 new file mode 100644
-index 0000000..4e71945
+index 0000000..6ddc700
 --- /dev/null
 +++ b/internal/multiview/pages_test.go
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,113 @@
 +package multiview
 +
 +import (
 +	"net/http"
 +	"net/http/httptest"
-+	"os"
-+	"path/filepath"
 +	"strings"
 +	"testing"
 +	"time"
@@ -932,7 +989,7 @@ index 0000000..4e71945
 +
 +func testWindows(t *testing.T, answer string, remember bool) events {
 +	e := events{asked: make(chan bool, 9), kept: make(chan bool, 9), quit: make(chan bool, 9)}
-+	e.openWindows = newWindows(filepath.Join(t.TempDir(), "on-close"))
++	e.openWindows = newWindows(t.TempDir())
 +	e.grace = 100 * time.Millisecond
 +	e.openWindows.ask = func() (string, bool) { e.asked <- true; return answer, remember }
 +	e.openWindows.notify = func() { e.kept <- true }
@@ -964,7 +1021,7 @@ index 0000000..4e71945
 +	e.closed(b)
 +	happens(t, "question", e.asked, true)
 +	happens(t, "quit", e.quit, true)
-+	if e.choice() != closeAsk {
++	if e.onClose.get() != closeAsk {
 +		t.Fatal("the answer was kept without being asked to")
 +	}
 +}
@@ -993,7 +1050,7 @@ index 0000000..4e71945
 +
 +func TestRememberQuit(t *testing.T) {
 +	e := testWindows(t, "", false)
-+	_ = os.WriteFile(e.file, []byte(closeQuit), 0o600)
++	_ = e.onClose.set(closeQuit)
 +	a := new(websocket.Conn)
 +	e.opened(a)
 +	e.closed(a)
@@ -1009,17 +1066,20 @@ index 0000000..4e71945
 +			r.Header.Set("Origin", origin)
 +		}
 +		w := httptest.NewRecorder()
-+		e.serveChoice(w, r)
++		e.serveChoices(w, r)
 +		return w
 +	}
-+	if w := send("POST", "?close=quit", "http://example.com"); w.Code != http.StatusForbidden || e.choice() != closeAsk {
++	if w := send("POST", "?close=quit", "http://example.com"); w.Code != http.StatusForbidden || e.onClose.get() != closeAsk {
 +		t.Fatal("another site changed the choice")
 +	}
 +	if w := send("POST", "?close=nonsense", ""); w.Code != http.StatusBadRequest {
 +		t.Fatal(w.Code)
 +	}
 +	send("POST", "?close=quit", "http://127.0.0.1:1984")
-+	if w := send("GET", "", ""); !strings.Contains(w.Body.String(), `"close":"quit"`) {
++	if w := send("GET", "", ""); !strings.Contains(w.Body.String(), `"close":"quit","theme":"dark"`) {
++		t.Fatal(w.Body.String())
++	}
++	if w := send("POST", "?theme=light", ""); !strings.Contains(w.Body.String(), `"close":"quit","theme":"light"`) {
 +		t.Fatal(w.Body.String())
 +	}
 +}
