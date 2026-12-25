@@ -18,7 +18,7 @@ const REASONS = [
     [/no answer about the SD card/i, 'No answer about recordings', 'The camera may have no SD card, or this model keeps recordings another way.'],
     [/does not have this recording/i, 'The camera no longer has this recording', 'It writes over the oldest ones. Pick a later time.'],
     [/not supported/i, 'No recordings on this model', 'Its connection type cannot carry them.'],
-    [/engine/i, 'The camera engine has stopped', 'Start it again with start.cmd.'],
+    [/engine/i, 'The camera engine has stopped', 'Start Multiview again.'],
     [/timeout|closed|EOF|reset|silent|failed to fetch|network/i, 'The camera ended the connection', 'It may be busy. Close Mi Home and try again.'],
 ];
 const explain = message => {

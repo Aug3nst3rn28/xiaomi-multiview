@@ -2,5 +2,3 @@
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 *.patch -text
-*.h265 binary
-*.mp4 binary
