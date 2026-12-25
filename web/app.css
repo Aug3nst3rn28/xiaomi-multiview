@@ -1,6 +1,7 @@
 /* The surround is a neutral mid grey, as in a grading suite, so that the eye
    judges the pictures and not the frame. Amber marks what is yours to touch. */
-:root {
+/* Pictures and what lies over them are dark in both themes. */
+:root, .view, .record {
     --wall: #3b3f45;
     --bar: #2b2e33;
     --tile: #101113;
@@ -9,13 +10,30 @@
     --ink: #f1f2f3;
     --ink-2: #bcc1c8;
     --amber: #f2b33d;
+    --mark: #f2b33d;    /* amber for lines and text */
+    --hover: #ffffff24;
     --rec: #ff6a61;
+}
+:root[data-theme=light] {
+    --wall: #cdd1d6;
+    --bar: #f4f5f6;
+    --tile: #ffffff;
+    --panel: #fafbfb;
+    --line: #858b94;
+    --ink: #1d2024;
+    --ink-2: #474d55;
+    --mark: #995c00;
+    --hover: #00000014;
+    --rec: #b3231a;
 
+    color-scheme: light;
+}
+:root {
     --label: Bahnschrift, "DIN Alternate", "Roboto Condensed", "Segoe UI", sans-serif;
     --body: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-
-    color-scheme: dark;
 }
+:root:not([data-theme=light]) { color-scheme: dark; }
+.view, .record { color: var(--ink); }
 
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
@@ -30,7 +48,7 @@ body {
     overflow: hidden;
 }
 
-:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--mark); outline-offset: 2px; }
 
 h1, h2, h3, strong, .button, .caption, #layouts, #count, #page { font-family: var(--label); }
 
@@ -62,7 +80,7 @@ select, input:not([type=checkbox]) { background: var(--tile); }
     border-radius: 4px;
     background: transparent;
 }
-.tool:hover { background: #ffffff24; }
+.tool:hover { background: var(--hover); }
 .tool.text { width: auto; padding: 0 8px; font: 600 13px var(--label); }
 
 .icon { display: block; width: 20px; height: 20px; }
@@ -88,7 +106,7 @@ select, input:not([type=checkbox]) { background: var(--tile); }
 #layouts { display: flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
 #layouts button { min-width: 36px; height: 30px; padding: 0 10px; border: 0; background: transparent; }
 #layouts button + button { border-left: 1px solid var(--line); }
-#layouts button:hover { background: #ffffff1a; }
+#layouts button:hover { background: var(--hover); }
 #layouts button[aria-pressed=true] { background: var(--ink); color: var(--bar); }
 #layouts button:focus-visible { outline-offset: -3px; }
 
@@ -112,7 +130,7 @@ select, input:not([type=checkbox]) { background: var(--tile); }
 /* Only for deliberate changes: while a window is being resized the views must follow at once. */
 .gliding .view { transition: left .22s ease-out, top .22s ease-out, width .22s ease-out, height .22s ease-out; }
 .view.selected { outline-color: #ffffff59; }
-.view:focus-visible { outline-color: var(--amber); }
+.view:focus-visible { outline-color: var(--mark); }
 
 /* Two lenses of one camera share a frame, split by a seam: side by side in a wide
    window, one above the other in a tall one. */
@@ -215,7 +233,7 @@ camera-video video { object-fit: contain; }
     background: transparent;
     touch-action: none;
 }
-.pad button:hover { background: #ffffff24; }
+.pad button:hover { background: var(--hover); }
 .pad button:active { background: var(--amber); color: #1c1503; }
 .pad .up { grid-area: 1 / 2; }
 .pad .left { grid-area: 2 / 1; }
@@ -245,7 +263,7 @@ camera-video video { object-fit: contain; }
 .choice { display: flex; flex: none; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
 .choice button { height: 30px; padding: 0 10px; border: 0; background: transparent; font-family: var(--label); white-space: nowrap; }
 .choice button + button { border-left: 1px solid var(--line); }
-.choice button:hover { background: #ffffff1a; }
+.choice button:hover { background: var(--hover); }
 .choice button[aria-pressed=true] { background: var(--ink); color: var(--bar); }
 .choice button:focus-visible { outline-offset: -3px; }
 
@@ -273,7 +291,7 @@ camera-video video { object-fit: contain; }
 .transport .day { min-width: 104px; font-family: var(--label); }
 .transport .choice { margin-left: 8px; }
 .transport .extras { margin-left: auto; }
-.transport .extras [aria-pressed=true]:not(:disabled) { color: var(--amber); }
+.transport .extras [aria-pressed=true]:not(:disabled) { color: var(--mark); }
 .transport .span { min-width: 52px; color: var(--ink-2); font: 13px var(--label); text-align: center; font-variant-numeric: tabular-nums; }
 
 .timeline { flex: none; height: 62px; }
@@ -295,7 +313,7 @@ camera-video video { object-fit: contain; }
 .calendar .days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; text-align: center; font-variant-numeric: tabular-nums; }
 .calendar .days span { padding: 4px 0; color: var(--ink-2); font-size: 12px; }
 .calendar .days button { position: relative; height: 34px; border: 0; border-radius: 4px; background: transparent; }
-.calendar .days button:hover:enabled { background: #ffffff24; }
+.calendar .days button:hover:enabled { background: var(--hover); }
 .calendar .days button:disabled { color: var(--line); cursor: default; }
 .calendar .days button[aria-current] { background: var(--ink); color: var(--bar); }
 .calendar .days .today { font-weight: 700; }
@@ -307,7 +325,7 @@ camera-video video { object-fit: contain; }
     width: 4px;
     height: 4px;
     border-radius: 50%;
-    background: var(--amber);
+    background: var(--mark);
 }
 .calendar .hint { margin-top: 8px; }
 
@@ -379,7 +397,7 @@ label input, label select { width: 100%; font-size: 14px; color: var(--ink); }
 }
 .camera { display: grid; gap: 4px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 .check { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--ink); }
-.check input { width: 16px; height: 16px; accent-color: var(--amber); }
+.check input { width: 16px; height: 16px; accent-color: var(--mark); }
 
 #toast {
     position: fixed;

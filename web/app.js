@@ -358,7 +358,8 @@ function openSettings() {
                 toggle(info.lenses.length > 1, 'Has two lenses', dual => setOverride(cam.did, {dual})),
                 toggle(info.lenses[0].motor, 'Can pan and tilt', motor => setOverride(cam.did, {motor})));
         }),
-        app.closing ? el('h3', {}, 'Window') : null,
+        el('h3', {}, 'Window'),
+        el('label', {}, 'Theme', themeSelect()),
         app.closing ? el('label', {}, 'When you close the window', closeSelect()) : null,
         app.warnings?.length ? el('p', {class: 'hint'}, `Not everything loaded: ${app.warnings.join('; ')}`) : null,
         el('h3', {}, 'Account'),
@@ -380,22 +381,30 @@ function openSettings() {
             }, 'Sign out')));
 }
 
-function closeSelect() {
-    const select = el('select', {
-        onchange: async () => {
-            try {
-                await engine.setWindowChoice(select.value);
-                app.closing = select.value;
-            } catch (e) {
-                select.value = app.closing;
-                app.toast(e.message);
-            }
-        },
-    }, ...[['ask', 'Ask what to do'], ['background', 'Keep running in the background'], ['quit', 'Quit Multiview']]
-        .map(([value, label]) => el('option', {value}, label)));
-    select.value = app.closing;
+/** A list of [value, label] to choose from. */
+function choose(value, options, onchange) {
+    const select = el('select', {onchange: () => onchange(select.value, select)},
+        ...options.map(([id, label]) => el('option', {value: id}, label)));
+    select.value = value;
     return select;
 }
+
+const themeSelect = () => choose(theme.choice, [['dark', 'Dark'], ['light', 'Light'], ['system', 'Same as Windows']], async value => {
+    theme.choice = value;
+    if (app.closing) await engine.setAppChoice({theme: value}).catch(e => app.toast(e.message));
+});
+
+const closeSelect = () => choose(app.closing,
+    [['ask', 'Ask what to do'], ['background', 'Keep running in the background'], ['quit', 'Quit Multiview']],
+    async (value, select) => {
+        try {
+            await engine.setAppChoice({close: value});
+            app.closing = value;
+        } catch (e) {
+            select.value = app.closing;
+            app.toast(e.message);
+        }
+    });
 
 // --- the app around this page ---
 
@@ -417,7 +426,9 @@ function holdWindow() {
 
 async function joinApp() {
     try {
-        app.closing = (await engine.windowChoice()).close;
+        const choices = await engine.appChoices();
+        app.closing = choices.close;
+        if (choices.theme && choices.theme !== theme.choice) theme.choice = choices.theme;
     } catch {
         return; // a plain engine: no app that could stay in the background
     }
@@ -473,6 +484,7 @@ document.addEventListener('keydown', ev => {
     }
 });
 panel.addEventListener('keydown', ev => ev.key === 'Escape' && panel.close());
+addEventListener('themechange', () => app.playback?.timeline?.draw()); // a canvas does not follow by itself
 new ResizeObserver(arrange).observe(wall);
 
 async function start() {
