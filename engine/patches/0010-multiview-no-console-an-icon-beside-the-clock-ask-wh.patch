@@ -1,24 +1,38 @@
-From 9f57339729c90277a89f9c4649d2fb4aefa1508f Mon Sep 17 00:00:00 2001
+From 1c83de817993b123d0997a184b6af37f1648485c Mon Sep 17 00:00:00 2001
 From: multiview <multiview@localhost>
 Date: Fri, 25 Dec 2026 13:27:42 +0000
 Subject: [PATCH] multiview: no console, an icon beside the clock, ask when the
  window closes
 
 ---
+ internal/api/static.go               |   2 +
  internal/multiview/dialog_windows.go | 611 +++++++++++++++++++++++++++
- internal/multiview/multiview.go      |  86 ++--
- internal/multiview/pages.go          | 193 +++++++++
+ internal/multiview/multiview.go      |  90 ++--
+ internal/multiview/pages.go          | 202 +++++++++
  internal/multiview/pages_test.go     | 113 +++++
  internal/multiview/tray_other.go     |  12 +
  internal/multiview/tray_windows.go   | 271 ++++++++++++
  main.go                              |   1 +
- 7 files changed, 1261 insertions(+), 26 deletions(-)
+ 8 files changed, 1276 insertions(+), 26 deletions(-)
  create mode 100644 internal/multiview/dialog_windows.go
  create mode 100644 internal/multiview/pages.go
  create mode 100644 internal/multiview/pages_test.go
  create mode 100644 internal/multiview/tray_other.go
  create mode 100644 internal/multiview/tray_windows.go
 
+diff --git a/internal/api/static.go b/internal/api/static.go
+index 8de4007..bc90503 100644
+--- a/internal/api/static.go
++++ b/internal/api/static.go
+@@ -22,6 +22,8 @@ func initStatic(staticDir string) {
+ 		if base > 0 {
+ 			r.URL.Path = r.URL.Path[base:]
+ 		}
++		// After an update, a browser must not mix saved files with new ones.
++		w.Header().Set("Cache-Control", "no-cache")
+ 		fileServer.ServeHTTP(w, r)
+ 	})
+ }
 diff --git a/internal/multiview/dialog_windows.go b/internal/multiview/dialog_windows.go
 new file mode 100644
 index 0000000..71a8594
@@ -637,7 +651,7 @@ index 0000000..71a8594
 +	return r.Right, r.Bottom
 +}
 diff --git a/internal/multiview/multiview.go b/internal/multiview/multiview.go
-index 5683b93..e08d970 100644
+index 5683b93..38aef4b 100644
 --- a/internal/multiview/multiview.go
 +++ b/internal/multiview/multiview.go
 @@ -12,6 +12,7 @@ import (
@@ -765,12 +779,23 @@ index 5683b93..e08d970 100644
  // build tells one release from another.
  func build() string {
  	version, _ := files.ReadFile("files/version")
+@@ -160,6 +194,10 @@ func unpack() (string, error) {
+ 
+ // open prefers Chrome: it plays H.265 with the graphics card.
+ func open() {
++	address := address
++	if hasTray {
++		address += "api/multiview/open"
++	}
+ 	if runtime.GOOS != "windows" {
+ 		fmt.Println("Open " + address)
+ 		return
 diff --git a/internal/multiview/pages.go b/internal/multiview/pages.go
 new file mode 100644
-index 0000000..a157651
+index 0000000..1e30999
 --- /dev/null
 +++ b/internal/multiview/pages.go
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,202 @@
 +package multiview
 +
 +import (
@@ -854,6 +879,7 @@ index 0000000..a157651
 +		return
 +	}
 +	api.HandleFunc("api/multiview", watch.serveChoices)
++	api.HandleFunc("api/multiview/open", serveOpen)
 +	api.HandleFunc("api/multiview/window", watch.serveWindow)
 +}
 +
@@ -882,6 +908,14 @@ index 0000000..a157651
 +		}
 +	}
 +	api.ResponseJSON(w, map[string]string{"close": o.onClose.get(), "theme": o.theme.get()})
++}
++
++// serveOpen is where a new window starts. It throws away the page of an earlier version, which
++// the browser may have saved, and goes on to the page.
++func serveOpen(w http.ResponseWriter, r *http.Request) {
++	w.Header().Set("Clear-Site-Data", `"cache"`)
++	w.Header().Set("Cache-Control", "no-store")
++	http.Redirect(w, r, "/", http.StatusFound)
 +}
 +
 +func (o *openWindows) serveWindow(w http.ResponseWriter, r *http.Request) {
