@@ -7,6 +7,7 @@ api:
     - /api
     - /api/ws
     - /api/multiview
+    - /api/multiview/open
     - /api/multiview/window
     - /api/streams
     - /api/stream.mp4

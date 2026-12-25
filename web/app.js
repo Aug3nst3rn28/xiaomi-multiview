@@ -1,3 +1,4 @@
+import './theme.js';
 import {engine} from './engine.js';
 import {canPlayH265} from './player.js';
 import {describe} from './models.js';
