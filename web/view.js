@@ -9,7 +9,7 @@ const DIRECTIONS = {ArrowLeft: LEFT, ArrowRight: RIGHT, ArrowUp: UP, ArrowDown: 
 
 // What went wrong, in words a person can act on. First match wins.
 const REASONS = [
-    [/engine/i, 'The camera engine has stopped', 'Start it again with start.cmd. This view comes back by itself.'],
+    [/engine/i, 'The camera engine has stopped', 'Start Multiview again. This view comes back by itself.'],
     [/do not know this camera/i, 'Xiaomi could not find this camera', 'Open Settings and look for cameras in every region.'],
     [/no answer from Xiaomi|find Xiaomi's servers/i, 'Cannot reach Xiaomi',
         'Check the internet connection. Some campus and office networks block camera traffic. A phone hotspot shows whether that is the reason.'],

@@ -1,4 +1,4 @@
-# What the page may use from the engine. start.cmd loads this file after data/config.yaml,
+# What the page may use from the engine. Multiview.exe loads this file after config.yaml,
 # so an update of the app brings its own list and your settings and login stay as they are.
 
 api:
@@ -6,6 +6,9 @@ api:
     - /
     - /api
     - /api/ws
+    - /api/multiview
+    - /api/multiview/open
+    - /api/multiview/window
     - /api/streams
     - /api/stream.mp4
     - /api/xiaomi

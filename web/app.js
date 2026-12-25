@@ -1,3 +1,4 @@
+import './theme.js';
 import {engine} from './engine.js';
 import {canPlayH265} from './player.js';
 import {describe} from './models.js';
@@ -358,6 +359,9 @@ function openSettings() {
                 toggle(info.lenses.length > 1, 'Has two lenses', dual => setOverride(cam.did, {dual})),
                 toggle(info.lenses[0].motor, 'Can pan and tilt', motor => setOverride(cam.did, {motor})));
         }),
+        el('h3', {}, 'Window'),
+        el('label', {}, 'Theme', themeSelect()),
+        app.closing ? el('label', {}, 'When you close the window', closeSelect()) : null,
         app.warnings?.length ? el('p', {class: 'hint'}, `Not everything loaded: ${app.warnings.join('; ')}`) : null,
         el('h3', {}, 'Account'),
         el('p', {class: 'hint'}, 'You stay signed in on this PC until you choose Sign out.'),
@@ -376,6 +380,60 @@ function openSettings() {
                     location.reload();
                 },
             }, 'Sign out')));
+}
+
+/** A list of [value, label] to choose from. */
+function choose(value, options, onchange) {
+    const select = el('select', {onchange: () => onchange(select.value, select)},
+        ...options.map(([id, label]) => el('option', {value: id}, label)));
+    select.value = value;
+    return select;
+}
+
+const themeSelect = () => choose(theme.choice, [['dark', 'Dark'], ['light', 'Light'], ['system', 'Same as Windows']], async value => {
+    theme.choice = value;
+    if (app.closing) await engine.setAppChoice({theme: value}).catch(e => app.toast(e.message));
+});
+
+const closeSelect = () => choose(app.closing,
+    [['ask', 'Ask what to do'], ['background', 'Keep running in the background'], ['quit', 'Quit Multiview']],
+    async (value, select) => {
+        try {
+            await engine.setAppChoice({close: value});
+            app.closing = value;
+        } catch (e) {
+            select.value = app.closing;
+            app.toast(e.message);
+        }
+    });
+
+// --- the app around this page ---
+
+/** The app sees by this connection that a window is open. Nothing else is sent, except "quit". */
+function holdWindow() {
+    const url = new URL('api/multiview/window', location.href);
+    url.protocol = url.protocol.replace('http', 'ws');
+    const socket = new WebSocket(url);
+    socket.onopen = () => app.ended && location.reload(); // it started again
+    socket.onmessage = ev => {
+        if (ev.data !== 'quit') return;
+        app.ended = true;
+        notice.textContent = 'Multiview has quit. You can close this window.'; // a browser may refuse to do it
+        notice.hidden = false;
+        window.close();
+    };
+    socket.onclose = () => setTimeout(holdWindow, 2000); // the app may start again
+}
+
+async function joinApp() {
+    try {
+        const choices = await engine.appChoices();
+        app.closing = choices.close;
+        if (choices.theme && choices.theme !== theme.choice) theme.choice = choices.theme;
+    } catch {
+        return; // a plain engine: no app that could stay in the background
+    }
+    holdWindow();
 }
 
 // --- messages instead of the wall ---
@@ -427,9 +485,11 @@ document.addEventListener('keydown', ev => {
     }
 });
 panel.addEventListener('keydown', ev => ev.key === 'Escape' && panel.close());
+addEventListener('themechange', () => app.playback?.timeline?.draw()); // a canvas does not follow by itself
 new ResizeObserver(arrange).observe(wall);
 
 async function start() {
+    joinApp();
     app.region = app.load('region') || 'sg';
     const layout = app.load('layout');
     if (SIZES.includes(Number(layout))) app.layout = Number(layout);

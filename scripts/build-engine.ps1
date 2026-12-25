@@ -1,4 +1,4 @@
-# Rebuilds engine\multiview-engine.exe from source: go2rtc 1.11.0 plus engine\patches.
+# Rebuilds Multiview.exe from source: go2rtc 1.11.0 plus engine\patches.
 # Needs Git and Go 1.26 or newer:  winget install Git.Git GoLang.Go
 
 $ErrorActionPreference = 'Stop'
@@ -33,10 +33,11 @@ Copy-Item (Join-Path $root 'engine\config.*.yaml'), (Join-Path $root 'version') 
 
 Push-Location $source
 try {
-    Invoke-Tool go @('test', './internal/xiaomi', './internal/streams', './pkg/xiaomi/...')
+    Invoke-Tool go @('test', './internal/multiview', './internal/xiaomi', './internal/streams', './pkg/xiaomi/...')
     $env:CGO_ENABLED = '0'
-    Invoke-Tool go @('build', '-trimpath', '-ldflags', '-s -w', '-o', (Join-Path $root 'engine\multiview-engine.exe'), '.')
+    # windowsgui: no console window. The app shows an icon beside the clock instead.
+    Invoke-Tool go @('build', '-trimpath', '-ldflags', '-s -w -H=windowsgui', '-o', (Join-Path $root 'Multiview.exe'), '.')
 } finally {
     Pop-Location
 }
-Write-Host 'Built engine\multiview-engine.exe. Started on its own, it runs the whole app.'
+Write-Host 'Built Multiview.exe.'

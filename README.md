@@ -29,7 +29,7 @@ Xiaomi's own Windows viewer is from 2022 and shows only one lens of a dual camer
 
 ![Recordings with a timeline for each lens](docs/recordings.png)
 
-*Pictures from demo mode.*
+*The cameras in these pictures are drawings.*
 
 ## Get started
 
@@ -40,6 +40,18 @@ Xiaomi's own Windows viewer is from 2022 and shows only one lens of a dual camer
 Needs Windows 10 or 11 (64-bit) and Google Chrome, which plays the cameras' H.265 video.
 
 **Does it help you? [Give it a star](https://github.com/Aug3nst3rn28/xiaomi-multiview), so that other camera owners find it.**
+
+## Window, background and theme
+
+- **No extra window.** While Multiview runs, it has an icon beside the clock. Click it to open the window, right-click it to quit. Windows may hide it behind the **^** arrow.
+- **Closing the window** asks what to do: **keep running in the background**, so that it opens faster next time, or **quit** completely. Tick **Do not ask again** to keep your answer.
+- **Dark or light:** choose Dark, Light or Same as Windows. The camera pictures stay dark in each, so that they are easy to see.
+
+Change the theme and what closing does in **Settings**, under **Window**.
+
+## Update
+
+Right-click the icon beside the clock, choose **Quit Multiview**, then start the new `Multiview.exe`. You stay signed in, and your settings stay too. Version 0.2.0 has no icon: close its black window instead.
 
 ## Cameras
 
@@ -81,16 +93,17 @@ Yours is missing or behaves strangely? [Open an issue](https://github.com/Aug3ns
 | The camera ended the connection | Too many viewers. Close Mi Home or the old viewer |
 | Cannot reach Xiaomi | Some campus and office networks block this traffic. Try a phone hotspot |
 | Slow over the internet | Switch that view to SD |
-| 404 or another version is running | Close the black Multiview window and start again |
+| 404 or another version is running | Right-click the Multiview icon beside the clock, choose **Quit Multiview**, and start again. See [Update](#update) |
+| A camera at home is slow or does not connect | Windows asks once whether Multiview may use the network: choose **Allow**. To change it later, search Windows for "Allow an app through Windows Firewall" and tick Multiview |
+| Something else | `%LOCALAPPDATA%\Multiview\multiview.log` holds the messages of the last run |
 
-## Try it without a camera, or build it
+## Build it
 
 ```
 git clone https://github.com/Aug3nst3rn28/xiaomi-multiview
 ```
 
-- **Build:** `powershell -ExecutionPolicy Bypass -File scripts\build-engine.ps1` (needs Git and Go). The result, `engine\multiview-engine.exe`, is the whole app.
-- **Demo mode:** after that, `demo.cmd` runs with pretend cameras (needs Node.js).
+- **Build:** `powershell -ExecutionPolicy Bypass -File scripts\build-engine.ps1` (needs Git and Go). The result, `Multiview.exe`, is the whole app.
 
 Pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). How the cameras talk: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
